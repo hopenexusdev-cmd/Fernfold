@@ -5,6 +5,8 @@ mod layout;
 mod paint;
 mod scene;
 mod studio;
+mod styles;
+mod typography;
 mod verify;
 
 use paint::Paint;
@@ -229,16 +231,24 @@ impl Window {
         if self.ui.scene.current().p.locked && field != Field::ViewWidth {
             return;
         }
-        let text = wide(&self.ui.field(field));
+        let multiline =
+            field == Field::Label && self.ui.scene.current().p.kind == scene::Kind::Text;
+        let text = wide(&self.ui.field(field).replace('\n', "\r\n"));
+        let height = if multiline { 108 } else { 30 };
+        let flags = if multiline {
+            WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32
+        } else {
+            ES_AUTOHSCROLL as u32
+        };
         let e = CreateWindowExW(
             WS_EX_CLIENTEDGE,
             w!("EDIT"),
             text.as_ptr(),
-            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+            WS_CHILD | WS_VISIBLE | flags,
             r.x as i32,
-            r.y as i32,
+            (r.y as i32).min(self.ui.h as i32 - height).max(0),
             (r.w as i32).max(40),
-            30,
+            height,
             h,
             null_mut(),
             GetModuleHandleW(null()),
@@ -455,6 +465,9 @@ impl Window {
                                 .is_some_and(|e| e.eq_ignore_ascii_case("fern"))
                             {
                                 path = Some(file)
+                            } else if file.extension().is_some_and(|e|e.eq_ignore_ascii_case("html")||e.eq_ignore_ascii_case("htm")) &&
+                            MessageBoxW(h,w!("Open as an editable design?\n\nOnly supported geometry, text, links, controls and SVG are converted. Normal flow, intrinsic defaults, body styles, inline markup and form behavior can change. Grid cells fill their track. Text heights become minimums.\n\nIDs, scripts, handlers, media, input values and external resources are omitted. Keep the original file and review at each target width."),w!("HTML import limits"),MB_OKCANCEL|MB_ICONINFORMATION)!=IDOK {
+                                return;
                             }
                             n
                         }
@@ -777,7 +790,9 @@ unsafe fn bench(dir: &File, started: Instant) -> formats::Result<()> {
     p.snapshot(&dir.join("focus.png"));
     verify::assets(dir, &mut p)?;
     verify::responsive(dir, &mut p)?;
+    verify::workflow(dir, &mut p)?;
     let mixed_ms = verify::mixed(&mut p);
+    let (first_text, cached_text) = verify::paragraphs();
     let mut root = scene::blank();
     for i in 0..1000 {
         let mut node = scene::Node::new(
@@ -850,6 +865,7 @@ unsafe fn bench(dir: &File, started: Instant) -> formats::Result<()> {
     timings.sort_by(f64::total_cmp);
     let report = serde_json::json!({
     "ok":true, "mixed_full_redraw_mean_ms":mixed_ms,
+    "paragraphs_1000_first_layout_ms":first_text,"paragraphs_1000_cached_layout_mean_ms":cached_text,
     "live_code":true, "layers":1000,"frames":600,
     "working_set_initial_kib":working,"working_set_after_export_kib":memory(),
     "first_offscreen_draw_ms":startup,"full_redraw_mean_ms":redraw,
@@ -945,6 +961,9 @@ unsafe fn start(started: Instant) -> formats::Result<()> {
         if msg.hwnd != hwnd
             && msg.message == WM_KEYDOWN
             && matches!(msg.wParam as u16, VK_RETURN | VK_ESCAPE | VK_TAB)
+            && !(msg.wParam == VK_RETURN as usize
+                && down(VK_SHIFT)
+                && GetWindowLongW(msg.hwnd, GWL_STYLE) & ES_MULTILINE != 0)
         {
             SendMessageW(
                 hwnd,

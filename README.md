@@ -1,6 +1,6 @@
 # Fernfold · native Windows design studio
 
-Fernfold lets you draw a shape, edit the curve, then copy the SVG that describes it. You can also assemble sections with real HTML controls and export the entire page. The default editor, input handling, drawing, project model and code generator are written in Rust. The native build uses Windows APIs and GDI+ and runs without JavaScript, Node, WebView2 or a local server.
+Fernfold lets you draw a shape, edit the curve, then copy the SVG that describes it. You can also assemble sections with real HTML controls and export the entire page. The default editor, input handling, drawing, project model and code generator are written in Rust. The native build uses Windows APIs, DirectWrite and GDI+ and runs without JavaScript, Node, WebView2 or a local server.
 
 ## Build and run
 
@@ -18,7 +18,20 @@ Select **Board** and click **New responsive example** in the inspector to try si
 4. Drag a grid item onto a sibling to reorder it. You can also use **Earlier**, **Later** or the arrow keys. **Order** replaces the resize handles for grid items. Controls keep an editable height, drawings preserve their aspect ratio, and nested grids grow with their contents.
 5. Open **Full page** to see the generated CSS Grid rules. Use **Asset** to reuse a section on another page. **Selection** includes a grid item's placement rules for its parent. Check the result at your target width using **Browser**.
 
-**Free** keeps manual positions. A free section inside a grid keeps its own internal coordinates and can clip at narrow widths. Enable Auto grid inside it for reflow. Text and controls retain their authored font size and height, so review long labels at phone widths. Save a native project to preserve the original free positions, hidden layers and locks. Exported HTML contains only the active layout.
+### Free sections inside a grid
+
+Use **Free** to position items manually. Inside a grid, the section offers two choices.
+
+- **Scale to fit** scales the design, its corner radii, text, drawings and controls together. New free sections use this setting. Set the base width and height for the composition. The generated wrapper uses CSS container units and typed division in `scale(calc(100cqw / 520px))` for a 520 px base. Both **Selection** and **Asset** include the wrapper. Use a browser that supports this expression. Check the smallest target width for legibility and usable tap targets.
+- **Fixed content** keeps the children at their original sizes. Older projects retain this behavior. Narrow cells may clip them. Use **Auto grid** on the section if the children should reflow independently.
+
+Save a native project to preserve free positions, hidden layers and locks. Exported HTML contains only the active layout.
+
+### Paragraphs
+
+Insert **Text** and double-click it. Use Shift+Enter to start a line, Enter to commit and Escape to cancel. In the inspector choose color, bold, font size, **Wrap text**, alignment and line height. The font is Segoe UI. Font size changes scale the line height. Wrapped text grows from its minimum height, and the next grid row moves down. Free placement keeps other objects where you put them. Check for overlap when text grows. **One line** retains the original fixed-height treatment for older designs.
+
+Windows measures the text at the design width in CSS pixels before zooming. HTML uses `white-space:pre-wrap` and `overflow-wrap:anywhere`. The project saves the text and typography settings. Measured lines are cached in memory and recomputed when the available width, text, weight or font size changes.
 
 ## From a stroke to a web asset
 
@@ -51,15 +64,36 @@ Recovery is stored beside the executable in `NativeWorkspace/recovery.fern`. Edi
 
 ### Import and compatibility
 
-The native editor reads its own project files, a subset of HTML with inline layout and native SVG shapes, and Android UI Automator XML with bounds. Foreign pages are editable approximations. External stylesheets, scripts, image assets, arbitrary SVG and browser layout rules are outside the native importer. Use trusted files and retain the originals.
+Open a UTF-8 HTML file with a single styled `main` for the page. Use embedded `style` blocks or inline declarations. The importer resolves static tag, class, ID, child and descendant selectors, selector lists, source order, specificity, inline priority and `!important`. It inherits color and supported typography. For example, save the following as an HTML file and resize it in the editor.
+
+```html
+<!doctype html>
+<style>
+  * { margin: 0; box-sizing: border-box; }
+  main {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+    width: 100%; max-width: 1080px; gap: 16px; padding: 20px;
+    align-items: start; background: #e6f0e8; color: #194a38;
+    font: 400 18px 'Segoe UI', sans-serif; line-height: 26px;
+  }
+  main > p { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .title { font-size: 24px; font-weight: bold; line-height: 34px; }
+</style>
+<main><p class="title">A field guide to woodland plants</p><p>Follow the trail to the stream.</p></main>
+```
+
+The native subset covers pixel dimensions and offsets, solid colors, corner radii, normal or bold Segoe UI, line height, left/center/right alignment, uniform grid padding and gap, free sections, common controls and Fernfold SVG shapes. An explicitly sized free section inside a grid is adapted as a scaled composition. A grid uses a minimum height of 80 px, caps padding to one quarter of the available width and allows tracks to shrink below their minimum on narrow screens. Wrapped text uses the imported height as a minimum.
+
+Unsupported declarations, conditional rules, external stylesheets, dynamic selectors and unsupported vector geometry can stop the import with a diagnostic. The import dialog explains conversion limits before replacing the board. Foreign documents are design references. Browser defaults, normal flow, inline markup, body styles and form semantics can change. The importer omits scripts, event handlers, original IDs, resource links, images, media and form values. Keep the original and test the resulting links and controls. Use trusted files. Android UI Automator XML with bounds remains available as a layout reference.
 
 For existing `.canvas` projects, screen libraries or browser-based CSS editing, use `./build.ps1 -Compatibility` and run `Studio-Test/Fernfold-Compatibility.exe`. This optional editor uses Wry, Tao, JavaScript and WebView2. See the [compatibility guide](docs/Compatibility.md). Its Workspace is separate from native recovery.
 
 ### Verification
 
-Run `./build.ps1 -BrowserTests` with Node, Playwright and Edge installed to render the exported HTML, re-open the design, compare path coordinates and test copied controls in another form. The test compares nested grid boxes across ten widths on both exported and reopened pages, checks the responsive example and exercises form controls. The optional test harness is separate from the application. Run `cargo clippy --release --locked --bin fernfold --tests -- -D warnings` to lint the native editor.
+Run `./build.ps1 -BrowserTests` with Node, Playwright and Edge installed to render the exported HTML, re-open the design, compare path coordinates and test copied controls in another form. The test compares the original and converted CSS fixture in Edge at eight widths, including screenshot equality. It checks 440 nested grid boxes across ten widths and compares four paragraphs at thirteen widths on export and reimport. It also inserts a scaled section into a separate form and verifies the submitted field value. These checks cover the supplied fixtures on Windows with Segoe UI. Other fonts, complex scripts, browser engines, rasterization and native control styling can produce different results. The optional test harness is separate from the application. Run `cargo clippy --release --locked --bin fernfold --tests -- -D warnings` to lint the native editor.
 
-`Fernfold-Native.exe --self-test` writes disposable fixtures, screenshots and `native-report.json` under NativeWorkspace. This exercises a hidden window, simulated input messages, undo and recovery. The benchmark measures offscreen drawing at 1440 × 900 with 1,000 layers and live code. Its 600 drag samples measure model updates, repaints and code rendering. Grid reflow timing measures layout calculations alone over 600 width changes. These measurements exclude monitor refresh, the Windows compositor and physical input latency.
+`Fernfold-Native.exe --self-test` writes disposable fixtures, screenshots and `native-report.json` under NativeWorkspace. This exercises a hidden window, simulated input messages, undo and recovery. The benchmark measures offscreen drawing at 1440 × 900 with 1,000 layers and live code. Its 600 drag samples measure model updates, repaints and code rendering. Grid reflow timing measures layout calculations alone over 600 width changes. A separate 1,000-paragraph benchmark reports the first layout and the mean of 100 cached layouts. These measurements exclude monitor refresh, the Windows compositor and physical input latency.
 
 ## Personal use and commercial licensing
 

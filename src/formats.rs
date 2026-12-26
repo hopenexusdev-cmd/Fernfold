@@ -166,11 +166,12 @@ fn svg(p: &Props, root: bool, flow: bool) -> String {
     s
 }
 pub fn checks(n: &Node) -> Vec<String> {
-    fn visit(n: &Node, issues: &mut Vec<String>) {
+    fn visit(n: &Node, issues: &mut Vec<String>, scale: f32) {
         if issues.len() >= 10 {
             return;
         }
         let p = &n.p;
+        let issues_contain_scale_warning = issues.iter().any(|v| v.contains("Scale to fit needs"));
         let mut warn = |issue: &str| {
             issues.push(format!(
                 "{} — {issue}",
@@ -197,22 +198,46 @@ pub fn checks(n: &Node) -> Vec<String> {
         if matches!(p.kind, Input | Radio | Select | Check) && p.binding.trim().is_empty() {
             warn("set a field name to include this value in a form")
         }
-        if matches!(p.kind, Input | Radio | Select | Check | Button | Text) && p.font * 1.2 > p.r.h
+        if p.paragraph.is_some() && n.lines.failed {
+            warn("Windows could not measure this paragraph. Check line breaks before export")
+        }
+        if p.paragraph.is_some_and(|a| a.leading < p.font) {
+            warn("line height is smaller than the font size")
+        }
+        if matches!(p.kind, Input | Radio | Select | Check | Button | Text)
+            && p.paragraph.is_none()
+            && p.font * 1.2 > p.r.h
         {
             warn("text may be clipped vertically")
         }
-        if p.kind == Text && p.label.chars().count() as f32 * p.font * 0.55 > n.frame().w {
+        if p.kind == Text
+            && p.paragraph.is_none()
+            && p.label.chars().count() as f32 * p.font * 0.55 > n.frame().w
+        {
             warn("check the text width in your browser")
         }
-        if matches!(p.kind, Input | Button | Select | Radio | Check) && n.frame().w < 64. {
+        if matches!(p.kind, Input | Button | Select | Radio | Check) && n.frame().w * scale < 64. {
             warn("control is narrower than 64 px at this width")
+        }
+        if n.content_scale() != 1. && !issues_contain_scale_warning {
+            warn("Scale to fit needs browser support for scale(calc(100cqw / 1px)). Check on your target device")
+        }
+        if matches!(p.kind, Text | Input | Radio | Select | Button | Check)
+            && scale < 1.
+            && scale * p.font < 12.
+        {
+            warn("scaled text is under 12 px. Use Auto grid or a larger font")
         }
         if !p.polygon.is_empty() && !n.children.is_empty() {
             warn("custom outline clips its contents")
         }
         for child in n.children.iter().filter(|c| !c.p.hidden) {
             let r = child.frame();
-            let outer = n.frame();
+            let outer = if p.scale_group && p.grid.is_none() {
+                p.r
+            } else {
+                n.frame()
+            };
             if r.x < 0. || r.y < 0. || r.x + r.w > outer.w + 0.01 || r.y + r.h > outer.h + 0.01 {
                 issues.push(format!(
                     "{} — extends past its section",
@@ -222,14 +247,14 @@ pub fn checks(n: &Node) -> Vec<String> {
             if issues.len() >= 10 {
                 break;
             }
-            visit(child, issues)
+            visit(child, issues, scale * n.content_scale())
         }
     }
     let mut out = vec![];
     if n.p.hidden {
         out.push("Selection is hidden".into())
     }
-    visit(n, &mut out);
+    visit(n, &mut out, 1.);
     out
 }
 fn write_node(n: &Node, out: &mut String, root: bool, flow: bool) {
@@ -240,6 +265,19 @@ fn write_node(n: &Node, out: &mut String, root: bool, flow: bool) {
     }
     if vector(n) {
         out.push_str(&svg(p, root, flow));
+        return;
+    }
+    if flow && p.scale_group && p.grid.is_none() {
+        // Keep one coordinate system for all descendants, including controls.
+        let (w, h) = (p.r.w, p.r.h);
+        let content = component(n).replacen(
+            "position:relative;",
+            &format!(
+                "position:absolute;transform-origin:0 0;transform:scale(calc(100cqw / {w}px));"
+            ),
+            1,
+        );
+        write!(out,"<div style=\"position:relative;container-type:inline-size;min-width:0;width:100%;aspect-ratio:{w}/{h};align-self:start;overflow:hidden\">{content}</div>").unwrap();
         return;
     }
     let mut r = p.r;
@@ -280,6 +318,8 @@ fn write_node(n: &Node, out: &mut String, root: bool, flow: bool) {
     }
     if let Some(grid) = p.grid {
         css.push_str(&grid.css((!flow).then_some(r.w)));
+    } else if p.paragraph.is_some() {
+        write!(css,"height:auto;min-height:{}px;display:block;padding:0;white-space:pre-wrap;overflow-wrap:anywhere;",r.h).unwrap();
     } else {
         let display = if p.kind == Section { "block" } else { "flex" };
         let padding = if matches!(p.kind, Input | Select) {
@@ -300,6 +340,15 @@ fn write_node(n: &Node, out: &mut String, root: bool, flow: bool) {
         "none"
     };
     write!(css,"background:{bg};color:#{:06x};font:{} {}px 'Segoe UI',sans-serif;overflow:hidden;box-sizing:border-box;border:none;margin:0;box-shadow:{shadow};",p.ink,if p.strong{700}else{400},p.font).unwrap();
+    if let Some(a) = p.paragraph {
+        write!(
+            css,
+            "line-height:{}px;text-align:{};",
+            a.leading,
+            a.alignment()
+        )
+        .unwrap();
+    }
     if p.kind == Button {
         css.push_str("justify-content:center;text-decoration:none;")
     }
@@ -314,7 +363,13 @@ fn write_node(n: &Node, out: &mut String, root: bool, flow: bool) {
     } else if p.kind == Ellipse {
         css.push_str("border-radius:50%;")
     } else {
-        let [a, b, c, d] = p.corners.map(|v| v.min(r.w.min(r.h) / 2.));
+        // Paragraphs and grids grow after layout. Their authored height is
+        // only a minimum, so let CSS constrain corners to the actual box.
+        let [a, b, c, d] = if p.paragraph.is_some() || p.grid.is_some() {
+            p.corners
+        } else {
+            p.corners.map(|v| v.min(r.w.min(r.h) / 2.))
+        };
         write!(css, "border-radius:{a}px {b}px {c}px {d}px;").unwrap()
     }
     let css = css
@@ -387,23 +442,59 @@ fn read_svg(el: dom_query::NodeRef<'_>, x: f32, y: f32) -> Result<Node> {
     if nodes.next().is_some() || child.attr("transform").is_some() {
         return Err("Use the compatibility editor for complex imported SVG".into());
     }
+    let unsupported="Use an untransformed Fernfold SVG with solid paints and a matching viewBox, or open the original in Compatibility.";
+    if el.attr("transform").is_some()
+        || el
+            .attr("viewBox")
+            .is_some_and(|v| v.as_ref() != format!("0 0 {w} {h}"))
+        || [
+            "opacity",
+            "filter",
+            "mask",
+            "clip-path",
+            "stroke-dasharray",
+            "fill-opacity",
+            "stroke-opacity",
+        ]
+        .iter()
+        .any(|key| child.attr(key).is_some() || el.attr(key).is_some())
+    {
+        return Err(unsupported.into());
+    }
     let mut n = Node::new(Box, rect(x, y, w, h), &attr("aria-label"));
     let prop = |k: &str| child.attr(k).map(|v| v.to_string()).unwrap_or_default();
-    let paint = |k: &str| {
-        prop(k)
-            .strip_prefix('#')
-            .and_then(|s| u32::from_str_radix(s, 16).ok())
-            .filter(|v| *v <= WHITE)
-    };
+    let paint = |k: &str| crate::styles::color(&prop(k).to_ascii_lowercase());
+    if (prop("fill") != "none" && paint("fill").is_none())
+        || (!matches!(prop("stroke").as_str(), "" | "none") && paint("stroke").is_none())
+    {
+        return Err(unsupported.into());
+    }
     n.p.fill = paint("fill");
     n.p.border = paint("stroke").is_some();
-    let normalized = |x: f32, y: f32| ((x / w).clamp(0., 1.), (y / h).clamp(0., 1.));
+    let normalized = |x: f32, y: f32| -> Result<Point> {
+        if !(-0.001..=w + 0.001).contains(&x) || !(-0.001..=h + 0.001).contains(&y) {
+            return Err("Keep all SVG points and handles inside the viewBox.".into());
+        }
+        Ok(((x / w).clamp(0., 1.), (y / h).clamp(0., 1.)))
+    };
     match child.node_name().as_deref() {
-        Some("ellipse") => n.p.kind = Ellipse,
+        Some("ellipse") => {
+            for (key, value) in [
+                ("cx", w / 2.),
+                ("cy", h / 2.),
+                ("rx", w / 2.),
+                ("ry", h / 2.),
+            ] {
+                if prop(key).parse::<f32>()? != value {
+                    return Err(unsupported.into());
+                }
+            }
+            n.p.kind = Ellipse;
+        }
         Some("polygon") => {
             for pair in prop("points").split_whitespace() {
                 let (x, y) = pair.split_once(',').ok_or("Expected coordinate pair")?;
-                n.p.polygon.push(normalized(x.parse()?, y.parse()?))
+                n.p.polygon.push(normalized(x.parse()?, y.parse()?)?)
             }
         }
         Some("path") => {
@@ -421,18 +512,19 @@ fn read_svg(el: dom_query::NodeRef<'_>, x: f32, y: f32) -> Result<Node> {
                     n.p.ink = paint("stroke").unwrap_or(INK);
                     n.p.border = false;
                     n.p.font = prop("stroke-width").parse()?;
-                    n.p.polygon.push(normalized(first.0, first.1));
+                    n.p.polygon.push(normalized(first.0, first.1)?);
                     loop {
                         let mut pair = || -> Result<Point> {
                             let a = it.next().ok_or("Missing X coordinate")?.parse()?;
                             let b = it.next().ok_or("Missing Y coordinate")?.parse()?;
-                            Ok(normalized(a, b))
+                            normalized(a, b)
                         };
                         n.p.controls.push([pair()?, pair()?]);
                         n.p.polygon.push(pair()?);
                         match it.next() {
                             Some("C") => continue,
-                            Some("Z") | None => break,
+                            Some("Z") if n.p.fill.is_some() && it.next().is_none() => break,
+                            None if n.p.fill.is_none() => break,
                             _ => return Err("Unexpected SVG command".into()),
                         }
                     }
@@ -453,6 +545,20 @@ fn read_svg(el: dom_query::NodeRef<'_>, x: f32, y: f32) -> Result<Node> {
             }
         }
         _ => return Err("Unsupported SVG element".into()),
+    }
+    if n.p.kind != Ink
+        && (n.p.border && paint("stroke") != Some(0xcedbd5) || child.attr("stroke-width").is_some())
+    {
+        return Err(unsupported.into());
+    }
+    if n.p.kind == Ink && paint("stroke").is_none() {
+        return Err(unsupported.into());
+    }
+    if child.node_name().as_deref() == Some("path")
+        && n.p.kind == Box
+        && !svg(&n.p, true, false).contains(&format!(" d=\"{}\"", prop("d")))
+    {
+        return Err("Unsupported rectangle path. Use the Fernfold four-corner path or the compatibility editor.".into());
     }
     Ok(n)
 }
@@ -480,16 +586,31 @@ fn from_html(s: &str) -> Result<Node> {
                 .unwrap_or("")
         };
         let num = |k: &str, or: f32| css(k).trim_end_matches("px").parse::<f32>().unwrap_or(or);
-        let color = |k: &str| {
-            css(k)
-                .strip_prefix('#')
-                .and_then(|s| u32::from_str_radix(s, 16).ok())
-                .filter(|v| *v <= WHITE)
-        };
+        let color = |k: &str| crate::styles::color(css(k));
         if tag.as_ref() == "svg" {
             return read_svg(el, num("left", 0.), num("top", 0.));
         }
         let children = el.children();
+        if css("container-type") == "inline-size" {
+            let inner = children
+                .iter()
+                .filter(|c| c.is_element())
+                .collect::<Vec<_>>();
+            if inner.len() != 1 || inner[0].node_name().as_deref() != Some("section") {
+                return Err("Scale to fit requires one section".into());
+            }
+            let mut group = read(*inner[0], depth + 1, count, 0., width)?;
+            let (w, h) = (group.p.r.w, group.p.r.h);
+            if css("aspect-ratio") != format!("{w}/{h}")
+                || !inner[0]
+                    .attr("style")
+                    .is_some_and(|v| v.contains(&format!("transform:scale(calc(100cqw / {w}px))")))
+            {
+                return Err("Scale group dimensions do not match its authored section".into());
+            }
+            group.p.scale_group = true;
+            return Ok(group);
+        }
         let nested = children
             .iter()
             .find(|c| c.node_name().as_deref() == Some("input"));
@@ -507,7 +628,7 @@ fn from_html(s: &str) -> Result<Node> {
             "button" | "a" => Button,
             "html" | "body" | "section" | "main" | "form" | "article" | "header" | "aside"
             | "nav" | "footer" => Section,
-            _ if children.iter().any(|n| n.is_element()) => Section,
+            _ if css("display") == "grid" || children.iter().any(|n| n.is_element()) => Section,
             _ => Text,
         };
         let mut label = if kind == Select {
@@ -521,10 +642,17 @@ fn from_html(s: &str) -> Result<Node> {
             attr("aria-label")
         } else if kind == Input {
             attr("placeholder")
+        } else if kind == Text && matches!(css("white-space"), "pre-wrap" | "pre") {
+            el.text().to_string()
+        } else if kind == Text {
+            el.text()
+                .split_ascii_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
         } else {
             el.text().trim().to_string()
         };
-        if label.is_empty() {
+        if label.is_empty() && kind == Section {
             label = kind.label().into()
         }
         let mut n = {
@@ -534,7 +662,14 @@ fn from_html(s: &str) -> Result<Node> {
                     num("left", if css("width") == "100%" { 0. } else { 12. }),
                     num("top", y),
                     num("width", num("max-width", width.max(16.))),
-                    num("height", 44.),
+                    num(
+                        "height",
+                        if kind == Text && css("white-space") != "pre" {
+                            num("min-height", 1.)
+                        } else {
+                            44.
+                        },
+                    ),
                 ),
                 &label,
             );
@@ -550,9 +685,14 @@ fn from_html(s: &str) -> Result<Node> {
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| attr("name"))
             }
-            n.p.fill = color("background-color")
-                .or(color("background"))
-                .or(n.p.fill);
+            if kind == Section {
+                // Browser sections have no default paint or outline.
+                n.p.border = false;
+                if tag.as_ref() != "body" {
+                    n.p.fill = None;
+                }
+            }
+            n.p.fill = color("background").or(n.p.fill);
             n.p.ink = color("color").unwrap_or(n.p.ink);
             n.p.font = num("font-size", if tag.as_ref() == "h1" { 34. } else { 16. });
             n.p.corners = [num("border-radius", 0.); 4];
@@ -562,26 +702,49 @@ fn from_html(s: &str) -> Result<Node> {
                     css("gap"),
                     css("padding"),
                 );
+                if n.p.grid.is_none() {
+                    return Err("Use repeat(auto-fit, minmax(min(100%, 280px), 1fr)), a uniform pixel gap and pixel padding".into());
+                }
             }
             n.p.hidden = css("display") == "none";
             if css("background") == "transparent" {
                 n.p.fill = None
             }
+            if css("border") == "none" || css("border") == "0" {
+                n.p.border = false;
+            }
             if !css("box-shadow").is_empty() {
                 n.p.border = css("box-shadow") != "none"
             }
-            let f = css("font").split_whitespace().collect::<Vec<_>>();
-            if f.len() > 1 {
-                n.p.strong = f[0] == "700";
-                n.p.font = f[1].trim_end_matches("px").parse().unwrap_or(n.p.font)
+            if !css("font-weight").is_empty() {
+                n.p.strong = matches!(css("font-weight"), "bold" | "700")
+            }
+            if kind == Text && css("white-space") != "pre" {
+                let mut para = crate::typography::Paragraph::new(n.p.font);
+                para.align = match css("text-align") {
+                    "center" => 1,
+                    "right" | "end" => 2,
+                    _ => 0,
+                };
+                if !css("line-height").is_empty() && css("line-height") != "normal" {
+                    para.leading = if css("line-height").ends_with("px") {
+                        num("line-height", para.leading)
+                    } else {
+                        num("line-height", 1.4) * n.p.font
+                    };
+                }
+                n.p.paragraph = Some(para);
             }
             let radii = css("border-radius")
                 .split_whitespace()
                 .filter_map(|v| v.trim_end_matches("px").parse::<f32>().ok())
                 .collect::<Vec<_>>();
-            if radii.len() == 4 {
-                n.p.corners.copy_from_slice(&radii)
-            }
+            n.p.corners = match radii.as_slice() {
+                [a, b] => [*a, *b, *a, *b],
+                [a, b, c] => [*a, *b, *c, *b],
+                [a, b, c, d] => [*a, *b, *c, *d],
+                _ => n.p.corners,
+            };
             if let Some(poly) = css("clip-path")
                 .strip_prefix("polygon(evenodd,")
                 .and_then(|v| v.strip_suffix(')'))
@@ -632,8 +795,18 @@ fn from_html(s: &str) -> Result<Node> {
                 {
                     continue;
                 }
-                let child = read(c, depth + 1, count, next, n.p.r.w - 24.)?;
-                next = next.max(child.p.r.y + child.p.r.h + 10.);
+                let mut child = read(c, depth + 1, count, next, n.p.r.w - 24.)?;
+                if n.p.grid.is_some()
+                    && child.p.kind == Section
+                    && child.p.grid.is_none()
+                    && !c.attr("style").is_some_and(|s| s.contains("width:100%;"))
+                {
+                    child.p.scale_group = true;
+                }
+                if n.p.grid.is_none() {
+                    child.reflow(f32::INFINITY);
+                }
+                next = next.max(child.frame().y + child.frame().h + 10.);
                 n.children.push(child)
             }
             if css("height").is_empty() || css("height") == "auto" {
@@ -643,9 +816,13 @@ fn from_html(s: &str) -> Result<Node> {
         Ok(n)
     }
     let doc = dom_query::Document::from(s);
-    let native = doc.select("body > main[style^='position:relative;left:0px;top:0px;']:only-child");
+    crate::styles::apply(&doc)?;
+    let native = doc.select("body > main[style]:only-child");
     if let Some(el) = native.nodes().first() {
-        return read(*el, 0, &mut 0, 0., 1200.);
+        let mut root = read(*el, 0, &mut 0, 0., 1200.)?;
+        root.p.r.x = 0.;
+        root.p.r.y = 0.;
+        return Ok(root);
     }
     let body = doc.select("body");
     let mut n = read(
@@ -790,5 +967,50 @@ mod tests {
         let a=android("<hierarchy><node bounds='[0,0][780,1600]' class='EditText' password='true' text='PRIVATE'/></hierarchy>").unwrap();
         assert_eq!(a.p.r.w, 390.);
         assert!(!page(&a).contains("PRIVATE"))
+    }
+}
+
+#[cfg(test)]
+mod css_tests {
+    use super::*;
+    #[test]
+    fn refuses_lossy_vectors() {
+        for shape in [
+            r#"<ellipse cx="20" cy="50" rx="15" ry="10" fill="red"/>"#,
+            r#"<polygon points="0,0 101,1 2,2" fill="white"/>"#,
+            r#"<polygon points="0,0 100,1 2,2" fill="url(#paint)"/>"#,
+        ] {
+            let s = format!(r#"<main><svg width="100" height="100">{shape}</svg></main>"#);
+            assert!(from_html(&s).is_err());
+        }
+    }
+    #[test]
+    fn refuses_lossy_css() {
+        for css in [
+            "@media screen {p{color:blue}}",
+            "a:hover{color:red}",
+            "p{color:var(--ink)}",
+            "p{background:linear-gradient(red,blue)}",
+            "p{font-family:Missing}",
+            "p{letter-spacing:2px}",
+            "main{display:flex}",
+            "main{display:grid;grid-template-columns:repeat(2,1fr)}",
+            "p{width:42vw}",
+            "/*",
+        ] {
+            let html = format!("<style>{css}</style><main><p>Test</p></main>");
+            assert!(from_html(&html).is_err(), "{css}")
+        }
+        assert!(from_html("<link rel='stylesheet' href='local.css'><main></main>").is_err());
+    }
+    #[test]
+    fn specificity_inheritance_and_inline() {
+        let n=from_html("<style>main{font-size:20px;color:#def}p,.line{color:red}.line{color:blue}#first{color:green}main > p{font-weight:bold}</style><main><p class='line' id='first'>One</p><p style='color:white'>Two</p><p class='line'>Three</p><span>Four</span></main>").unwrap();
+        assert_eq!(
+            n.children.iter().map(|n| n.p.ink).collect::<Vec<_>>(),
+            [0x8000, WHITE, 255, 0xddeeff]
+        );
+        assert!(n.children[0].p.strong);
+        assert_eq!(n.children[2].p.font, 20.);
     }
 }

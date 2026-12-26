@@ -20,6 +20,7 @@ pub enum Field {
     W,
     H,
     Font,
+    Leading,
     Radius,
     Binding,
     Minimum,
@@ -68,6 +69,9 @@ pub enum Action {
     Fill(Option<u32>),
     Color(bool),
     Bold,
+    Wrap(bool),
+    TextAlign(u8),
+    ScaleGroup(bool),
     Border,
     Hide,
     Lock,
@@ -304,6 +308,9 @@ impl Studio {
             0 if !self.scene.selected.is_empty() => {
                 crate::formats::in_parent(n, self.scene.in_grid())
             }
+            1 if self.scene.in_grid() && n.p.scale_group && n.p.grid.is_none() => {
+                crate::formats::in_parent(n, true)
+            }
             _ => crate::formats::component(n),
         }
     }
@@ -353,7 +360,7 @@ impl Studio {
                     let scale = if self.scene.in_grid() && p.kind == Box {
                         r.w / p.r.w
                     } else {
-                        self.zoom
+                        self.zoom * self.scene.root.local_scale(&self.scene.selected)
                     };
                     let d = (10. + p.corners[i] * scale * 0.6).min(r.w.min(r.h) * 0.35);
                     (
@@ -412,7 +419,7 @@ impl Studio {
                     .contains(self.board_point(point))
             {
                 let r = self.project(self.scene.root.world(&dest));
-                let d = 3. * self.zoom;
+                let d = 3. * self.zoom * self.scene.root.local_scale(&dest);
                 self.stroke.push((
                     point.0.clamp(r.x + d, (r.x + r.w - d).max(r.x + d)),
                     point.1.clamp(r.y + d, (r.y + r.h - d).max(r.y + d)),
@@ -484,7 +491,7 @@ impl Studio {
                 return None;
             }
             let r = self.project(self.scene.root.world(&self.parent()));
-            let step = 3. * self.zoom;
+            let step = 3. * self.zoom * self.scene.root.local_scale(&self.parent());
             let v = (
                 point
                     .0
@@ -526,6 +533,8 @@ impl Studio {
         let before = self.selection();
         let pointer = self.board_point(point);
         let managed = self.scene.in_grid();
+        let scale = self.scene.root.local_scale(&self.scene.selected);
+        let zoom = self.zoom * scale;
         let d = self.drag.as_mut().unwrap();
         let dx = point.0 - d.start.0;
         let dy = point.1 - d.start.1;
@@ -542,13 +551,18 @@ impl Studio {
             let group = self.scene.root.get(parent).unwrap();
             let outer = self.scene.root.world(parent);
             d.reorder = group.children.iter().enumerate().find_map(|(i, c)| {
-                (i != selected && !c.p.hidden && c.frame().at(outer.pos()).contains(pointer))
-                    .then_some(i)
+                (i != selected
+                    && !c.p.hidden
+                    && c.frame()
+                        .scale(self.scene.root.local_scale(parent))
+                        .at(outer.pos())
+                        .contains(pointer))
+                .then_some(i)
             });
             return Some(self.area);
         }
         let step = if self.snap { 8. } else { 1. };
-        let delta = |x: f32| (x / self.zoom / step).round() * step;
+        let delta = |x: f32| (x / zoom / step).round() * step;
         let (mut x, mut y) = (delta(dx), delta(dy));
         let p = self.scene.props();
         let r = d.initial.r;
@@ -578,13 +592,18 @@ impl Studio {
             Grip::Round(i) => {
                 let delta = (if i < 2 { y } else { -y }) + (if i == 0 || i == 3 { x } else { -x });
                 let ratio = if managed && p.kind == Box {
-                    r.w * self.zoom / before.w
+                    r.w * zoom / before.w
                 } else {
                     1.
                 };
+                let limit = if p.paragraph.is_some() || p.grid.is_some() {
+                    before.w.min(before.h) / zoom
+                } else {
+                    r.w.min(r.h)
+                };
                 let radius = (d.initial.corners[i] + delta * ratio / 1.2)
                     .round()
-                    .clamp(0., r.w.min(r.h) / 2.);
+                    .clamp(0., limit / 2.);
                 p.corners = d.initial.corners;
                 if shift {
                     p.corners = [radius; 4]
@@ -594,8 +613,8 @@ impl Studio {
             }
             Grip::Control(_, _) | Grip::Vertex(_) if p.kind == Ink => {
                 p.clone_from(&d.initial);
-                let dx = dx / if managed { before.w } else { r.w * self.zoom };
-                let dy = dy / if managed { before.h } else { r.h * self.zoom };
+                let dx = dx / if managed { before.w } else { r.w * zoom };
+                let dy = dy / if managed { before.h } else { r.h * zoom };
                 let adjust = |v: &mut Point| {
                     v.0 += dx;
                     v.1 += dy
@@ -642,7 +661,7 @@ impl Studio {
             _ => (),
         }
         self.scene.constrain();
-        if self.scene.current().p.grid.is_some() {
+        if self.scene.current().p.grid.is_some() || self.scene.current().p.paragraph.is_some() {
             self.scene.layout();
             return Some(self.area);
         }
@@ -654,14 +673,15 @@ impl Studio {
             if !cancel {
                 let parent = self.parent();
                 let r = self.scene.root.world(&parent);
+                let scale = self.scene.root.local_scale(&parent);
                 let points = pts
                     .into_iter()
                     .map(|pt| {
                         let v = self.board_point(pt);
-                        (v.0 - r.x, v.1 - r.y)
+                        ((v.0 - r.x) / scale, (v.1 - r.y) / scale)
                     })
                     .collect::<Vec<_>>();
-                if let Some(n) = crate::curves::stroke(&points, self.zoom) {
+                if let Some(n) = crate::curves::stroke(&points, self.zoom * scale) {
                     self.scene.add(parent, n);
                     self.mode = Mode::Resize;
                     self.pen = false;
@@ -786,7 +806,8 @@ impl Studio {
         let pos = if let Some(screen) = pt {
             let p = self.board_point(screen);
             let a = self.scene.root.world(&parent);
-            (p.0 - a.x, p.1 - a.y)
+            let scale = self.scene.root.local_scale(&parent);
+            ((p.0 - a.x) / scale, (p.1 - a.y) / scale)
         } else if parent.is_empty() {
             let i = (dest.children.len() % 7) as f32;
             (x + i * 10., y + i * 10.)
@@ -808,7 +829,13 @@ impl Studio {
             Check => "Check option",
             _ => k.label(),
         };
-        let node = Node::new(k, rect(pos.0, pos.1, size.0.min(dest.p.r.w), size.1), label);
+        let mut node = Node::new(k, rect(pos.0, pos.1, size.0.min(dest.p.r.w), size.1), label);
+        if k == Text {
+            node.p.paragraph = Some(crate::typography::Paragraph::new(node.p.font));
+        }
+        if k == Section {
+            node.p.scale_group = true;
+        }
         self.scene.add(parent, node);
         if self.scene.root.p.grid.is_some() && self.focus.is_none() {
             self.frame_viewport();
@@ -852,6 +879,7 @@ impl Studio {
             Field::W => nice(p.r.w),
             Field::H => nice(p.r.h),
             Field::Font => p.font.to_string(),
+            Field::Leading => nice(p.paragraph.map_or(0., |a| a.leading)),
             Field::Radius => p.corners[0].to_string(),
         }
     }
@@ -869,7 +897,10 @@ impl Studio {
         if f == Field::Binding {
             p.binding = value.trim().chars().take(1024).collect()
         } else if f == Field::Label {
-            p.label = value
+            p.label = value.replace("\r\n", "\n").replace('\r', "\n");
+            if p.kind == Text && p.label.contains('\n') && p.paragraph.is_none() {
+                p.paragraph = Some(crate::typography::Paragraph::new(p.font))
+            }
         } else if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()) {
             let size = v.clamp(4., 32000.);
             match f {
@@ -891,7 +922,18 @@ impl Studio {
                     p.font = v.clamp(1., 256.);
                     p.frame_ink()
                 }
-                Field::Font => p.font = v.clamp(2., 512.),
+                Field::Leading => {
+                    if let Some(a) = &mut p.paragraph {
+                        a.leading = v.clamp(1., 4000.)
+                    }
+                }
+                Field::Font => {
+                    let size = v.clamp(2., 512.);
+                    if let Some(a) = &mut p.paragraph {
+                        a.leading = (a.leading * size / p.font).round().clamp(1., 4000.);
+                    }
+                    p.font = size;
+                }
                 _ => (),
             }
         }
@@ -1047,7 +1089,7 @@ impl Studio {
                         self.status = "Layer limit reached".into();
                         return;
                     }
-                    let r = self.scene.root.world(&parent);
+                    let r = self.scene.root.get(&parent).unwrap().p.r;
                     c.p.r.x = (c.p.r.x + 16.).min((r.w - c.p.r.w).max(0.));
                     c.p.r.y = (c.p.r.y + 16.).min((r.h - c.p.r.h).max(0.));
                     if c.p.kind == Section
@@ -1097,7 +1139,7 @@ impl Studio {
                 let parent = if root {
                     self.scene.root.p.r
                 } else {
-                    self.scene.root.world(&path[..path.len() - 1])
+                    self.scene.root.get(&path[..path.len() - 1]).unwrap().p.r
                 };
                 let p = self.scene.props();
                 match cmd {
@@ -1116,6 +1158,22 @@ impl Studio {
                     },
                     Fill(v) => p.fill = v,
                     Bold => p.strong = !p.strong,
+                    Wrap(on) if p.kind == Text => {
+                        if !on && p.label.contains('\n') {
+                            self.status = "Remove line breaks before switching to one line".into();
+                            return;
+                        }
+                        p.paragraph = on.then(|| {
+                            p.paragraph
+                                .unwrap_or_else(|| crate::typography::Paragraph::new(p.font))
+                        });
+                    }
+                    TextAlign(i) if i <= 2 => {
+                        if let Some(a) = &mut p.paragraph {
+                            a.align = i
+                        }
+                    }
+                    ScaleGroup(on) if p.kind == Section => p.scale_group = on,
                     Border => p.border = !p.border,
                     Hide if !root => p.hidden = !p.hidden,
                     Lock if !root => p.locked = !p.locked,
@@ -1162,7 +1220,7 @@ fn points(p: &Props) -> &[Point] {
 fn render_node(p: &mut Paint, n: &Node, base: Point, s: f32, dirty: Rect, rectangular: bool) {
     let v = &n.p;
     let r = n.frame().scale(s).at(base);
-    let s = if matches!(v.kind, Box | Ellipse | Ink) {
+    let s = if matches!(v.kind, Box | Ellipse | Ink) || (v.scale_group && v.grid.is_none()) {
         s * n.frame().w / v.r.w
     } else {
         s
@@ -1182,6 +1240,10 @@ fn render_node(p: &mut Paint, n: &Node, base: Point, s: f32, dirty: Rect, rectan
         return;
     }
     p.shape(v, r, s);
+    if v.paragraph.is_some() {
+        p.paragraph(r, n, s, dirty);
+        return;
+    }
     let clip = if !n.children.is_empty() || !v.polygon.is_empty() {
         Some(p.push_clip())
     } else {
@@ -1400,15 +1462,16 @@ impl Studio {
         p.fill(content, 0x142d26);
         let code = if self.stroke.len() >= 2 {
             let a = self.scene.root.world(&self.parent());
+            let scale = self.scene.root.local_scale(&self.parent());
             let points = self
                 .stroke
                 .iter()
                 .map(|p| {
                     let q = self.board_point(*p);
-                    (q.0 - a.x, q.1 - a.y)
+                    ((q.0 - a.x) / scale, (q.1 - a.y) / scale)
                 })
                 .collect::<Vec<_>>();
-            crate::curves::stroke(&points, self.zoom)
+            crate::curves::stroke(&points, self.zoom * scale)
                 .map(|n| {
                     if self.source == 0 {
                         crate::formats::placed(&n)
@@ -1809,6 +1872,60 @@ impl Studio {
         };
         field(p, self, span(y), Field::Label, "");
         y += 42.;
+        if v.kind == Text {
+            self.row(
+                p,
+                rect(left, y, width * 0.64, 31.),
+                &[("Color", Color(true), false), ("Bold", Bold, v.strong)],
+            );
+            field(
+                p,
+                self,
+                rect(left + width * 0.66, y, width * 0.34, 31.),
+                Field::Font,
+                "px",
+            );
+            y += 36.;
+            p.text(
+                span(y),
+                "Shift + Enter adds a line",
+                12.,
+                MUTED,
+                false,
+                false,
+            );
+            y += 32.;
+            self.row(
+                p,
+                span(y),
+                &[
+                    ("One line", Wrap(false), v.paragraph.is_none()),
+                    ("Wrap text", Wrap(true), v.paragraph.is_some()),
+                ],
+            );
+            y += 36.;
+            if let Some(a) = v.paragraph {
+                self.row(
+                    p,
+                    span(y),
+                    &[
+                        ("Left", TextAlign(0), a.align == 0),
+                        ("Center", TextAlign(1), a.align == 1),
+                        ("Right", TextAlign(2), a.align == 2),
+                    ],
+                );
+                y += 36.;
+                p.label(left, y + 2., width * 0.55, "Line height", MUTED, false);
+                field(
+                    p,
+                    self,
+                    rect(left + width * 0.56, y, width * 0.44, 31.),
+                    Field::Leading,
+                    "px",
+                );
+                y += 38.;
+            }
+        }
         if v.kind == Section {
             p.label(left, y, width, "Layout", INK, true);
             y += 29.;
@@ -1849,6 +1966,16 @@ impl Studio {
                 );
                 p.text(span(y), &msg, 12., GREEN, false, false);
                 y += 34.;
+            } else if managed {
+                self.row(
+                    p,
+                    span(y),
+                    &[
+                        ("Fixed content", ScaleGroup(false), !v.scale_group),
+                        ("Scale to fit", ScaleGroup(true), v.scale_group),
+                    ],
+                );
+                y += 38.;
             } else if root {
                 p.text(
                     span(y),
@@ -1940,7 +2067,29 @@ impl Studio {
             );
             y += 37.;
             if v.grid.is_none() && !crate::formats::vector(self.scene.current()) {
-                p.label(left, y + 1., half, "Height", MUTED, false);
+                if v.scale_group {
+                    p.label(left, y + 1., half, "Base width", MUTED, false);
+                    field(
+                        p,
+                        self,
+                        rect(left + half + 6., y, half, 31.),
+                        Field::W,
+                        "px",
+                    );
+                    y += 38.;
+                }
+                p.label(
+                    left,
+                    y + 1.,
+                    half,
+                    if v.paragraph.is_some() {
+                        "Min height"
+                    } else {
+                        "Height"
+                    },
+                    MUTED,
+                    false,
+                );
                 field(
                     p,
                     self,
@@ -2078,14 +2227,14 @@ impl Studio {
         } else {
             if v.kind == Ink {
                 p.label(left, y, width * 0.6, "Stroke width", INK, true);
-            } else if matches!(v.kind, Text | Button | Input | Select | Check | Radio) {
+            } else if matches!(v.kind, Button | Input | Select | Check | Radio) {
                 self.row(
                     p,
                     rect(left, y, width * 0.64, 31.),
                     &[("Text", Color(true), false), ("Bold", Bold, v.strong)],
                 );
             }
-            if matches!(v.kind, Text | Button | Input | Select | Check | Radio | Ink) {
+            if matches!(v.kind, Button | Input | Select | Check | Radio | Ink) {
                 field(
                     p,
                     self,
@@ -2160,6 +2309,76 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scaled_free_drag_and_pen_use_design_coordinates() {
+        let mut board = blank();
+        board.p.grid = Some(crate::layout::Grid::default());
+        let mut group = Node::new(Section, rect(0., 0., 700., 400.), "Group");
+        group.p.scale_group = true;
+        let mut panel = Node::new(Section, rect(30., 40., 600., 300.), "Panel");
+        panel
+            .children
+            .push(Node::new(Button, rect(40., 60., 200., 72.), "Go"));
+        group.children.push(panel);
+        board.children.push(group);
+        let mut u = Studio::new(board);
+        u.action(Viewport(390));
+        assert_eq!(u.zoom, 1.);
+        let r = u.scene.root.world(&[0, 0, 0]);
+        assert_eq!(r, rect(55., 70., 100., 36.));
+        let point = u.project(r);
+        let press = (point.x + 25., point.y + 14.);
+        let rev = u.scene.revision;
+        let origin = u.origin;
+        for i in 0..100 {
+            u.moving((press.0 + i as f32 % 30., press.1), false);
+        }
+        u.down(press, false, false);
+        u.finish(false);
+        assert_eq!(u.scene.selected, [0, 0, 0]);
+        assert_eq!(u.origin, origin);
+        assert_eq!(u.scene.revision, rev);
+        u.down(press, false, false);
+        u.moving((press.0 + 28., press.1 + 10.), false);
+        u.finish(false);
+        assert_eq!(u.scene.current().p.r.pos(), (96., 80.));
+        assert_eq!(u.selection(), point.at((28., 10.)));
+        u.action(Undo);
+        assert_eq!(u.scene.root.world(&[0, 0, 0]), r);
+        u.action(Pick(vec![0, 0]));
+        let panel = u.selection();
+        u.action(Pen);
+        u.down((panel.x + 20., panel.y + 110.), false, false);
+        u.moving((panel.x + 70., panel.y + 120.), false);
+        u.moving((panel.x + 200., panel.y + 100.), false);
+        u.finish(false);
+        assert_eq!(u.scene.current().p.kind, Ink);
+        assert!(u.scene.current().p.r.w >= 360.);
+        assert!((u.selection().x - panel.x - 20.).abs() < 4.);
+        u.action(Undo);
+        assert_eq!(u.scene.root.count(), 4);
+    }
+    #[test]
+    fn paragraph_edit_preserves_explicit_breaks_and_undo() {
+        let mut u = Studio::new(blank());
+        u.action(Add(Text));
+        u.update(Field::W, "120".into());
+        u.update(Field::Label, "First\r\n\r\nLast\n".into());
+        assert_eq!(u.scene.current().lines.rows, ["First", "", "Last"]);
+        let code = u.output();
+        u.action(Wrap(false));
+        assert_eq!(code, u.output());
+        u.action(TextAlign(1));
+        assert!(u.output().contains("text-align:center"));
+        u.action(Undo);
+        assert_eq!(code, u.output());
+        u.update(Field::Label, "abcdefghijklmnopqrstu".into());
+        assert!(u.scene.current().lines.rows.len() > 1);
+        u.action(Wrap(false));
+        assert!(u.scene.current().p.paragraph.is_none());
+        u.action(Undo);
+        assert!(u.scene.current().lines.rows.len() > 1);
+    }
     #[test]
     fn grid_drag_and_preview() {
         let mut u = Studio::new(blank());

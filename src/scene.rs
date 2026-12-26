@@ -119,6 +119,10 @@ pub const PALETTE: [u32; 10] = [
 pub struct Props {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid: Option<crate::layout::Grid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paragraph: Option<crate::typography::Paragraph>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scale_group: bool,
     pub kind: Kind,
     pub r: Rect,
     pub label: String,
@@ -140,6 +144,8 @@ pub struct Props {
 pub struct Node {
     #[serde(skip)]
     pub(crate) resolved: Option<Rect>,
+    #[serde(skip)]
+    pub lines: crate::typography::Lines,
     pub p: Props,
     pub children: Vec<Node>,
 }
@@ -165,8 +171,11 @@ impl Node {
         };
         Self {
             resolved: None,
+            lines: Default::default(),
             p: Props {
                 grid: None,
+                paragraph: None,
+                scale_group: false,
                 kind,
                 r,
                 label: label.into(),
@@ -194,9 +203,11 @@ impl Node {
     pub fn world(&self, path: &[usize]) -> Rect {
         let mut current = self;
         let mut r = self.frame();
+        let mut scale = 1.;
         for &i in path {
+            scale *= current.content_scale();
             current = &current.children[i];
-            r = current.frame().at(r.pos())
+            r = current.frame().scale(scale).at(r.pos())
         }
         r
     }
@@ -215,7 +226,8 @@ impl Node {
                     continue;
                 }
                 trail.push(i);
-                if find(c, (pt.0 - r.x, pt.1 - r.y), trail, skip) {
+                let scale = c.content_scale();
+                if find(c, ((pt.0 - r.x) / scale, (pt.1 - r.y) / scale), trail, skip) {
                     return true;
                 }
                 if *skip == 0 {
@@ -235,6 +247,10 @@ impl Node {
     pub fn valid(&self, depth: usize) -> bool {
         let r = self.p.r;
         depth <= 32
+            && (!self.p.scale_group || self.p.kind == Section)
+            && self.p.paragraph.is_none_or(|v| {
+                self.p.kind == Text && v.align <= 2 && (1.0..=4000.).contains(&v.leading)
+            })
             && self
                 .p
                 .grid
@@ -416,6 +432,7 @@ impl Edit {
         }
         fn node(n: &Node) -> usize {
             props(&n.p)
+                + n.lines.heap_bytes()
                 + n.children.capacity() * size_of::<Node>()
                 + n.children.iter().map(node).sum::<usize>()
         }
@@ -587,7 +604,7 @@ impl Scene {
         parent.push(self.root.get(&parent).unwrap().children.len());
         self.execute(Edit::Insert(parent, node));
         self.constrain();
-        if self.current().p.grid.is_some() {
+        if self.current().p.grid.is_some() || self.current().p.paragraph.is_some() {
             self.layout()
         }
     }

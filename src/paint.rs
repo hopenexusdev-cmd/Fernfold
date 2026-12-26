@@ -24,6 +24,7 @@ pub struct Paint {
     family: *mut GpFontFamily,
     fonts: Vec<(i32, bool, *mut GpFont)>,
     mono: *mut GpFont,
+    paragraph: *mut GpStringFormat,
     format: *mut GpStringFormat,
     utf16: Vec<u16>,
 }
@@ -38,6 +39,7 @@ impl Drop for Paint {
             }
             GdipDeleteFontFamily(self.family);
             GdipDeleteStringFormat(self.format);
+            GdipDeleteStringFormat(self.paragraph);
             GdipDeletePath(self.path);
             GdipDeleteBrush(self.brush.cast());
             GdipDeletePen(self.pen);
@@ -81,6 +83,7 @@ impl Paint {
             fonts: vec![],
             mono: null_mut(),
             format: null_mut(),
+            paragraph: null_mut(),
             utf16: Vec::with_capacity(96),
         };
         GdipCreateFromHDC(dc, &mut p.g);
@@ -97,6 +100,12 @@ impl Paint {
             GdipCreateFont(family, 13., 0, UnitPixel, &mut p.mono);
             GdipDeleteFontFamily(family);
         }
+        GdipStringFormatGetGenericTypographic(&mut p.paragraph);
+        GdipSetStringFormatFlags(
+            p.paragraph,
+            StringFormatFlagsNoWrap | StringFormatFlagsNoClip,
+        );
+        GdipSetStringFormatLineAlign(p.paragraph, StringAlignmentCenter);
         GdipCreateStringFormat(StringFormatFlagsNoWrap, 0, &mut p.format);
         GdipSetStringFormatLineAlign(p.format, StringAlignmentCenter);
         GdipSetStringFormatTrimming(p.format, StringTrimmingEllipsisCharacter);
@@ -321,7 +330,34 @@ impl Paint {
             );
         }
     }
+    pub fn paragraph(&mut self, r: Rect, n: &crate::scene::Node, s: f32, dirty: Rect) {
+        let para = n.p.paragraph.unwrap();
+        let h = para.leading * s;
+        let state = self.push_clip();
+        std::mem::swap(&mut self.format, &mut self.paragraph);
+        unsafe {
+            GdipSetTextRenderingHint(self.g, TextRenderingHintAntiAlias);
+        }
+        for (i, line) in n.lines.rows.iter().enumerate() {
+            let row = rect(r.x, r.y + i as f32 * h, r.w, h);
+            if row.touches(dirty) {
+                self.draw_string(
+                    row,
+                    line,
+                    n.p.font * s,
+                    n.p.ink,
+                    n.p.strong,
+                    para.align as i32,
+                )
+            }
+        }
+        std::mem::swap(&mut self.format, &mut self.paragraph);
+        self.pop(state);
+    }
     pub fn text(&mut self, r: Rect, t: &str, size: f32, c: u32, bold: bool, center: bool) {
+        self.draw_string(r, t, size, c, bold, i32::from(center))
+    }
+    fn draw_string(&mut self, r: Rect, t: &str, size: f32, c: u32, bold: bool, align: i32) {
         if t.is_empty() || r.w < 1. || r.h < 1. {
             return;
         }
@@ -352,14 +388,7 @@ impl Paint {
                 Width: r.w,
                 Height: r.h,
             };
-            GdipSetStringFormatAlign(
-                self.format,
-                if center {
-                    StringAlignmentCenter
-                } else {
-                    StringAlignmentNear
-                },
-            );
+            GdipSetStringFormatAlign(self.format, align);
             GdipSetSolidFillColor(self.brush, c | 0xff000000);
             GdipDrawString(
                 self.g,
@@ -373,7 +402,14 @@ impl Paint {
         }
     }
     pub fn label(&mut self, x: f32, y: f32, w: f32, t: &str, c: u32, bold: bool) {
-        self.text(rect(x, y, w, 26.), t, 13., c, bold, false)
+        self.text(
+            rect(x, y, w, 26.),
+            t.lines().next().unwrap_or_default(),
+            13.,
+            c,
+            bold,
+            false,
+        )
     }
     pub fn snapshot(&self, file: &std::path::Path) -> bool {
         unsafe {

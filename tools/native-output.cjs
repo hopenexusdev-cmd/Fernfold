@@ -76,6 +76,86 @@ const read=name=>fs.readFileSync(path.join(dir,name),'utf8');
    }
   }
   console.log('PASS '+boxes+' boxes across '+Object.keys(layouts).length+' widths on export and reimport. Maximum difference '+worst.toFixed(4)+' CSS px.');
+  for(const width of [320,390,655,656,768,972,1080,1280]){
+   await tab.setViewportSize({width,height:940});
+   const measure=async file=>{
+    await tab.setContent(read(file));
+    return tab.evaluate(async()=>{
+     await document.fonts.ready;
+     return [...document.querySelectorAll('main,main > *')].map(el=>{
+      const {x,y,width,height}=el.getBoundingClientRect();
+      const {color,backgroundColor,fontSize,fontWeight,lineHeight,textAlign}=getComputedStyle(el);
+      const runs=[];
+      if(el.tagName!=='MAIN'){
+       const range=new Range();range.selectNodeContents(el);
+       for(const r of range.getClientRects())runs.push([r.x,r.y,r.width,r.height]);
+      }
+      // A container has no text runs. In this LTR fixture start and left resolve identically.
+      const text=runs.length?{fontSize,fontWeight,lineHeight,textAlign:textAlign==='start'?'left':textAlign}:{};
+      return {x,y,width,height,color,backgroundColor,text,runs};
+     });
+    });
+   };
+   const before=await measure('original.html'),pixels=await tab.screenshot();
+   const after=await measure('converted.html');
+   assert(pixels.equals(await tab.screenshot()),'CSS import changed rendered pixels at '+width);
+   assert.deepEqual(after,before,'CSS import changed the supported page at '+width);
+  }
+  await tab.setContent('<!doctype html><form style="width:260px;margin:0">'+read('mailing-list.html')+'</form>');
+  const reused=tab.getByPlaceholder('Email address');
+  assert.equal((await reused.boundingBox()).width,190);
+  await reused.fill('test@example.invalid');
+  assert.equal(await tab.locator('form').evaluate(f=>new FormData(f).get('email')),'test@example.invalid');
+  console.log('PASS original CSS and converted page matched at 8 widths, scaled form asset retained field geometry and data.');
+  const designs=JSON.parse(read('workflow.json'));
+  let lineCount=0,paragraphs=0,mixedWorst=0;
+  for(const file of ['workflow.html','workflow-reopened.html']){
+   await tab.setContent(read(file));
+   for(const [width,items] of Object.entries(designs)){
+    await tab.setViewportSize({width:Number(width),height:980});
+    const result=await tab.evaluate(async()=>{
+     await document.fonts.ready;
+     const groups=document.querySelectorAll('section');
+     const nodes=[document.querySelector('main'),groups[0],...groups[0].children,groups[1],...groups[1].children];
+     return {overflow:document.documentElement.scrollWidth-innerWidth,items:nodes.map(el=>{
+      const r=el.getBoundingClientRect(),lines=[];
+      if(getComputedStyle(el).whiteSpace==='pre-wrap'){
+       const node=el.firstChild,range=new Range();
+       let y;
+       for(let i=0;i<node.length;i++){
+        range.setStart(node,i);range.setEnd(node,i+1);
+        const top=range.getBoundingClientRect().y;
+        if(y===undefined||Math.abs(top-y)>1){lines.push('');y=top}
+        lines[lines.length-1]+=node.data[i];
+       }
+      }
+      return {box:{x:r.x,y:r.y,w:r.width,h:r.height},lines:lines.map(s=>s.trimEnd())};
+     })};
+    });
+    assert.equal(result.overflow,0,file+' overflow at '+width);
+    assert.equal(result.items.length,items.length);
+    result.items.forEach(({lines},i)=>{
+     if(items[i].lines.length){
+      paragraphs++;lineCount+=lines.length;
+      assert.deepEqual(lines,items[i].lines.map(s=>s.trimEnd()),file+' line breaks at width '+width+' item '+i);
+     }
+    });
+    result.items.forEach(({box},i)=>{
+     for(const key of ['x','y','w','h']){
+      const delta=Math.abs(box[key]-items[i].box[key]);
+      mixedWorst=Math.max(mixedWorst,delta);
+      assert(delta<0.15,file+' width '+width+' item '+i+' '+key+' delta '+delta);
+     }
+    });
+    if(+width===390||+width===1100){
+     await tab.getByPlaceholder('Email address').fill('hello@example.invalid');
+     assert.equal(await tab.getByPlaceholder('Email address').inputValue(),'hello@example.invalid');
+     await tab.evaluate(()=>window.scrollTo(0,0));
+     await tab.screenshot({path:path.join(dir,'web-workflow-'+width+'.png'),fullPage:true});
+    }
+   }
+  }
+  console.log('PASS '+paragraphs+' paragraphs, '+lineCount+' native and browser lines across '+Object.keys(designs).length+' mixed-layout widths. Maximum box difference '+mixedWorst.toFixed(4)+' CSS px.');
   await tab.setContent(read('starter.html'));
   for(const [width,count] of [[1200,3],[768,2],[390,1]]){
    await tab.setViewportSize({width,height:860});

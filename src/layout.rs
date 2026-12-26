@@ -43,18 +43,30 @@ impl Grid {
         format!("display:grid;white-space:normal;align-items:start;align-content:start;grid-template-columns:repeat(auto-fit,minmax(min(100%,{}px),1fr));gap:{}px;padding:min({}px,25%{cap});min-height:80px;height:auto;",self.minimum,self.gap,self.padding)
     }
     pub fn parse(tracks: &str, gap: &str, padding: &str) -> Option<Self> {
+        let tracks = tracks.replace(char::is_whitespace, "");
         let minimum = tracks
-            .strip_prefix("repeat(auto-fit,minmax(min(100%,")?
-            .strip_suffix("px),1fr))")?
+            .strip_prefix("repeat(auto-fit,minmax(min(100%,")
+            .and_then(|v| v.strip_suffix("px),1fr))"))
+            .or_else(|| {
+                tracks
+                    .strip_prefix("repeat(auto-fit,minmax(")?
+                    .strip_suffix("px,1fr))")
+            })?
             .parse()
             .ok()?;
-        let gap = gap.strip_suffix("px")?.parse().ok()?;
-        let padding = padding
-            .strip_prefix("min(")?
-            .split_once("px,25%")?
-            .0
-            .parse()
-            .ok()?;
+        let px = |s: &str| {
+            if matches!(s, "" | "0") {
+                Some(0)
+            } else {
+                s.strip_suffix("px")?.parse().ok()
+            }
+        };
+        let gap = px(gap)?;
+        let padding = if let Some(v) = padding.strip_prefix("min(") {
+            v.split_once("px,25%")?.0.parse().ok()?
+        } else {
+            px(padding)?
+        };
         let g = Self {
             minimum,
             gap,
@@ -65,6 +77,22 @@ impl Grid {
 }
 
 impl Node {
+    pub fn content_scale(&self) -> f32 {
+        if self.p.scale_group && self.p.grid.is_none() {
+            self.frame().w / self.p.r.w
+        } else {
+            1.
+        }
+    }
+    pub fn local_scale(&self, path: &[usize]) -> f32 {
+        let mut node = self;
+        let mut scale = self.content_scale();
+        for &i in path {
+            node = &node.children[i];
+            scale *= node.content_scale();
+        }
+        scale
+    }
     pub fn frame(&self) -> Rect {
         self.resolved.unwrap_or(self.p.r)
     }
@@ -82,7 +110,7 @@ impl Node {
             r.x = x;
             r.y = y;
             r.w = width;
-            if matches!(self.p.kind, Kind::Box | Kind::Ellipse | Kind::Ink) {
+            if matches!(self.p.kind, Kind::Box | Kind::Ellipse | Kind::Ink) || self.p.scale_group {
                 r.h = self.p.r.h * (width / self.p.r.w)
             }
         }
@@ -112,9 +140,15 @@ impl Node {
             r.h = (row_y + row_h + padding).max(80.);
             self.resolved = Some(r)
         } else {
-            self.resolved = assigned.map(|_| r);
+            if let Some(para) = self.p.paragraph {
+                r.h =
+                    r.h.max(para.leading * self.lines.resolve(&self.p, r.w) as f32);
+                self.resolved = Some(r);
+            } else {
+                self.resolved = assigned.map(|_| r);
+            }
             for child in &mut self.children {
-                if child.p.kind == Kind::Section {
+                if child.p.kind == Kind::Section || child.p.paragraph.is_some() {
                     child.layout(None, 0., 0.)
                 } else {
                     child.resolved = None
