@@ -1,0 +1,47 @@
+// Optional output test. The Windows application runs without Node or Playwright.
+const assert=require('node:assert/strict');
+const {chromium}=require('playwright');
+const fs=require('node:fs'),path=require('node:path');
+const dir=process.argv[2]||'Studio-Test/NativeWorkspace';
+const read=name=>fs.readFileSync(path.join(dir,name),'utf8');
+(async()=>{
+ const browser=await chromium.launch({channel:'msedge',args:['--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
+ try{
+  const tab=await browser.newPage({viewport:{width:1460,height:920}});
+  await tab.route('**/*',r=>r.abort());
+  const page=read('page.html'),asset=read('curve.svg'),section=read('card.html'),placed=read('selection.txt');
+  assert(page.includes(placed));assert(!/data-fern|<script|<canvas|contenteditable/.test(page));
+  const geometry=JSON.parse(read('geometry.json'));
+  await tab.setContent(page);
+  let result=await tab.locator('main > svg').evaluate(svg=>{
+   const path=svg.querySelector('path'),rect=svg.getBoundingClientRect();
+   const coords=path.getAttribute('d').match(/[-+]?(?:\d*\.)?\d+(?:e[-+]?\d+)?/gi).map(Number);
+   return {coords:coords.map((v,i)=>v+(i%2?rect.y:rect.x)),d:path.getAttribute('d'),len:path.getTotalLength()}
+  });
+  let expected=[geometry[0][0],...geometry.flatMap(segment=>segment.slice(1))].flat();
+  assert.equal(result.coords.length,expected.length);assert(result.len>800);
+  const error=Math.max(...result.coords.map((v,i)=>Math.abs(v-expected[i])));
+  assert(error<=1/32,'curve position changed by '+error);
+  assert.deepEqual(await tab.locator('section').boundingBox(),{x:100,y:335,width:960,height:290});
+  assert.deepEqual(await tab.locator('input[name=user]').boundingBox(),{x:136,y:421,width:290,height:48});
+  await tab.screenshot({path:path.join(dir,'web-output.png')});
+  await tab.setContent(read('reopened.html'));
+  assert.equal(await tab.locator('section > *').count(),8);
+  const newLength=await tab.locator('main > svg path').evaluate(el=>el.getTotalLength());
+  assert(Math.abs(result.len-newLength)<0.01);
+  assert.equal(await tab.locator('select option').count(),2);
+  await tab.setContent('<!doctype html><body style="margin:53px"><article style="width:360px">'+asset+'</article><form style="margin:30px">'+section+'</form>');
+  let svg=tab.locator('article svg');assert.equal(await svg.locator('path').getAttribute('d'),result.d);
+  assert.equal((await svg.boundingBox()).width,360);
+  assert.equal((await tab.locator('form section').boundingBox()).x,83);
+  await tab.getByPlaceholder('Your name').fill('New name');
+  await tab.getByRole('checkbox').check();
+  await tab.getByRole('radio',{name:'Yes'}).check();
+  await tab.getByRole('radio',{name:'No'}).check();
+  assert(!await tab.getByRole('radio',{name:'Yes'}).isChecked());
+  await tab.getByRole('combobox').selectOption('Work');
+  assert.deepEqual(await tab.evaluate(()=>Object.fromEntries(new FormData(document.querySelector('form')))),{user:'New name',category:'Work','opt-in':'Keep in touch',reply:'No'});
+  await tab.getByRole('link',{name:'Continue'}).click();assert(tab.url().endsWith('#next'));
+  console.log('PASS standalone HTML, reusable controls, SVG rescaling and '+geometry.length+' cubic segments. Maximum coordinate difference '+error.toFixed(5)+' CSS px.');
+ }finally{await browser.close()}
+})()
