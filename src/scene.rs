@@ -117,6 +117,8 @@ pub const PALETTE: [u32; 10] = [
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Props {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<crate::layout::Grid>,
     pub kind: Kind,
     pub r: Rect,
     pub label: String,
@@ -134,10 +136,17 @@ pub struct Props {
     pub locked: bool,
     pub border: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Node {
+    #[serde(skip)]
+    pub(crate) resolved: Option<Rect>,
     pub p: Props,
     pub children: Vec<Node>,
+}
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        self.p == other.p && self.children == other.children
+    }
 }
 impl Node {
     pub fn new(kind: Kind, r: Rect, label: &str) -> Self {
@@ -155,7 +164,9 @@ impl Node {
             8.
         };
         Self {
+            resolved: None,
             p: Props {
+                grid: None,
                 kind,
                 r,
                 label: label.into(),
@@ -182,21 +193,29 @@ impl Node {
     }
     pub fn world(&self, path: &[usize]) -> Rect {
         let mut current = self;
-        let mut r = self.p.r;
+        let mut r = self.frame();
         for &i in path {
             current = &current.children[i];
-            r = current.p.r.at(r.pos())
+            r = current.frame().at(r.pos())
         }
         r
     }
     pub fn hit(&self, point: Point, skip: &mut usize) -> Option<Path> {
         fn find(n: &Node, pt: Point, trail: &mut Path, skip: &mut usize) -> bool {
             for (i, c) in n.children.iter().enumerate().rev() {
-                if c.p.hidden || c.p.locked || !c.p.contains(pt) {
+                let r = c.frame();
+                if c.p.hidden || c.p.locked || !r.contains(pt) {
+                    continue;
+                }
+                let mapped = (
+                    c.p.r.x + (pt.0 - r.x) * c.p.r.w / r.w,
+                    c.p.r.y + (pt.1 - r.y) * c.p.r.h / r.h,
+                );
+                if !c.p.contains(mapped) {
                     continue;
                 }
                 trail.push(i);
-                if find(c, (pt.0 - c.p.r.x, pt.1 - c.p.r.y), trail, skip) {
+                if find(c, (pt.0 - r.x, pt.1 - r.y), trail, skip) {
                     return true;
                 }
                 if *skip == 0 {
@@ -216,6 +235,10 @@ impl Node {
     pub fn valid(&self, depth: usize) -> bool {
         let r = self.p.r;
         depth <= 32
+            && self
+                .p
+                .grid
+                .is_none_or(|g| self.p.kind == Section && g.valid())
             && r.x.is_finite()
             && r.y.is_finite()
             && r.x.abs() < 1e6
@@ -410,16 +433,32 @@ pub struct Scene {
     undo: VecDeque<Edit>,
     redo: Vec<Edit>,
     pub revision: u64,
+    pub viewport: u16,
 }
 impl Scene {
-    pub fn new(root: Node) -> Self {
+    pub fn new(mut root: Node) -> Self {
+        root.reflow(f32::INFINITY);
         Self {
+            viewport: 0,
             root,
             selected: vec![],
             undo: VecDeque::new(),
             redo: vec![],
             revision: 0,
         }
+    }
+    pub fn layout(&mut self) {
+        let width = if self.viewport == 0 {
+            f32::INFINITY
+        } else {
+            self.viewport as f32
+        };
+        self.root.reflow(width)
+    }
+    pub fn in_grid(&self) -> bool {
+        self.selected
+            .split_last()
+            .is_some_and(|(_, parent)| self.root.get(parent).unwrap().p.grid.is_some())
     }
     pub fn current(&self) -> &Node {
         self.root.get(&self.selected).unwrap()
@@ -450,7 +489,8 @@ impl Scene {
         self.undo.push_back(edit);
         self.redo.clear();
         self.revision += 1;
-        self.trim_history()
+        self.trim_history();
+        self.layout()
     }
     /// Do not silently crop children at a section boundary. The same bounds
     /// apply to pointer movement, keyboard nudge and typed coordinates.
@@ -459,11 +499,17 @@ impl Scene {
             .selected
             .split_last()
             .map(|(_, parent)| self.root.get(parent).unwrap().p.r);
+        // A managed item has no absolute bounds to clamp to its parent.
+        if self.in_grid() {
+            return;
+        }
         let mut min = (1f32, 1f32);
-        for v in &self.current().children {
-            let r = v.p.r;
-            min.0 = min.0.max(r.x + r.w);
-            min.1 = min.1.max(r.y + r.h);
+        if self.current().p.grid.is_none() {
+            for v in &self.current().children {
+                let r = v.p.r;
+                min.0 = min.0.max(r.x + r.w);
+                min.1 = min.1.max(r.y + r.h);
+            }
         }
         let r = &mut self.props().r;
         r.w = r.w.max(min.0);
@@ -531,7 +577,8 @@ impl Scene {
             let e = self.apply(edit);
             self.redo.push(e)
         }
-        self.trim_history()
+        self.trim_history();
+        self.layout()
     }
     pub fn add(&mut self, mut parent: Path, node: Node) {
         if !node.valid(parent.len() + 1) || node.count() + self.root.count() > 20001 {
@@ -539,7 +586,10 @@ impl Scene {
         }
         parent.push(self.root.get(&parent).unwrap().children.len());
         self.execute(Edit::Insert(parent, node));
-        self.constrain()
+        self.constrain();
+        if self.current().p.grid.is_some() {
+            self.layout()
+        }
     }
     pub fn remove(&mut self) {
         if !self.selected.is_empty() {

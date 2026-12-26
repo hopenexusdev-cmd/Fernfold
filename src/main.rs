@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod curves;
 mod formats;
+mod layout;
 mod paint;
 mod scene;
 mod studio;
@@ -225,7 +226,7 @@ impl Window {
         EndPaint(h, &ps);
     }
     unsafe fn start_field(&mut self, h: HWND, field: Field, r: Rect) {
-        if self.ui.scene.current().p.locked {
+        if self.ui.scene.current().p.locked && field != Field::ViewWidth {
             return;
         }
         let text = wide(&self.ui.field(field));
@@ -320,6 +321,8 @@ impl Window {
             && !matches!(
                 cmd,
                 Preview
+                    | Viewport(_)
+                    | Edit(Field::ViewWidth)
                     | Save
                     | SaveAs
                     | Open
@@ -432,12 +435,14 @@ impl Window {
                         }
                 }
             }
-            Open | New => {
+            Open | New | NewGrid => {
                 if !self.confirm_replace(h) {
                     return;
                 }
                 let mut path = None;
-                let root = if cmd == New {
+                let root = if cmd == NewGrid {
+                    layout::starter()
+                } else if cmd == New {
                     scene::blank()
                 } else {
                     let Some(file) = dialog(h, true, "fern") else {
@@ -485,7 +490,7 @@ impl Window {
                 } else if cmd == Open {
                     self.ui.status = "Imported editable reference • check layout".into()
                 }
-                self.saved = if cmd == Open && self.target.is_none() {
+                self.saved = if cmd == NewGrid || cmd == Open && self.target.is_none() {
                     u64::MAX
                 } else {
                     0
@@ -771,6 +776,7 @@ unsafe fn bench(dir: &File, started: Instant) -> formats::Result<()> {
     ui.draw(&mut p, None);
     p.snapshot(&dir.join("focus.png"));
     verify::assets(dir, &mut p)?;
+    verify::responsive(dir, &mut p)?;
     let mixed_ms = verify::mixed(&mut p);
     let mut root = scene::blank();
     for i in 0..1000 {
@@ -830,8 +836,26 @@ unsafe fn bench(dir: &File, started: Instant) -> formats::Result<()> {
     if formats::page(&formats::open(&file)?) != html {
         return Err("HTML round trip failed".into());
     }
+    // Time reflow separately from Windows drawing and the code pane.
+    ui.scene.root.p.grid = Some(layout::Grid::default());
+    let mut flow = Vec::with_capacity(600);
+    for i in 0..600 {
+        ui.scene.viewport = [390, 615, 616, 768, 911, 1200][i % 6];
+        let timer = Instant::now();
+        ui.scene.layout();
+        std::hint::black_box(&ui.scene.root);
+        flow.push(timer.elapsed().as_secs_f64() * 1000.);
+    }
+    flow.sort_by(f64::total_cmp);
     timings.sort_by(f64::total_cmp);
-    let report = serde_json::json!({"ok":true,"mixed_full_redraw_mean_ms":mixed_ms,"live_code":true,"layers":1000,"frames":600,"working_set_initial_kib":working,"working_set_after_export_kib":memory(),"first_offscreen_draw_ms":startup,"full_redraw_mean_ms":redraw,"drag_damage_p50_ms":timings[300],"drag_damage_p95_ms":timings[570],"drag_damage_max_ms":timings[599]});
+    let report = serde_json::json!({
+    "ok":true, "mixed_full_redraw_mean_ms":mixed_ms,
+    "live_code":true, "layers":1000,"frames":600,
+    "working_set_initial_kib":working,"working_set_after_export_kib":memory(),
+    "first_offscreen_draw_ms":startup,"full_redraw_mean_ms":redraw,
+    "drag_damage_p50_ms":timings[300],"drag_damage_p95_ms":timings[570],
+    "drag_damage_max_ms":timings[599],"grid_reflow_p95_ms":flow[570]
+    });
     std::fs::write(
         dir.join("native-report.json"),
         serde_json::to_vec_pretty(&report)?,

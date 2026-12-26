@@ -66,7 +66,7 @@ fn escape(s: &str) -> String {
 /// Export only the representation used in a page. No runtime or app state.
 pub fn component(n: &Node) -> String {
     let mut s = String::new();
-    write_node(n, &mut s, true);
+    write_node(n, &mut s, true, false);
     if n.p.kind == Section && !s.is_empty() {
         s = s.replacen("<main ", "<section ", 1);
         if s.ends_with("</main>") {
@@ -77,13 +77,16 @@ pub fn component(n: &Node) -> String {
     s
 }
 pub fn placed(n: &Node) -> String {
+    in_parent(n, false)
+}
+pub fn in_parent(n: &Node, flow: bool) -> String {
     let mut s = String::new();
-    write_node(n, &mut s, false);
+    write_node(n, &mut s, false, flow);
     s
 }
 pub fn page(n: &Node) -> String {
     let mut content = String::new();
-    write_node(n, &mut content, true);
+    write_node(n, &mut content, true, false);
     format!("<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n  <title>{}</title>\n</head>\n<body style=\"margin:0\">\n{}\n</body>\n</html>",escape(&n.p.label),content)
 }
 pub fn link_ok(s: &str) -> bool {
@@ -95,7 +98,7 @@ pub fn link_ok(s: &str) -> bool {
 pub fn vector(n: &Node) -> bool {
     matches!(n.p.kind, Ink | Box | Ellipse)
 }
-fn svg(p: &Props, root: bool) -> String {
+fn svg(p: &Props, root: bool, flow: bool) -> String {
     use std::fmt::Write;
     let r = p.r;
     let num = |n: f32| {
@@ -112,7 +115,9 @@ fn svg(p: &Props, root: bool) -> String {
         .map(|v| format!("#{v:06x}"))
         .unwrap_or_else(|| "none".into());
     let stroke = if p.border { "#cedbd5" } else { "none" };
-    let style = if root {
+    let style = if flow {
+        "display:block;width:100%;height:auto;min-width:0;align-self:start".into()
+    } else if root {
         "display:block;max-width:100%;height:auto".into()
     } else {
         format!(
@@ -196,15 +201,19 @@ pub fn checks(n: &Node) -> Vec<String> {
         {
             warn("text may be clipped vertically")
         }
-        if p.kind == Text && p.label.chars().count() as f32 * p.font * 0.55 > p.r.w {
+        if p.kind == Text && p.label.chars().count() as f32 * p.font * 0.55 > n.frame().w {
             warn("check the text width in your browser")
+        }
+        if matches!(p.kind, Input | Button | Select | Radio | Check) && n.frame().w < 64. {
+            warn("control is narrower than 64 px at this width")
         }
         if !p.polygon.is_empty() && !n.children.is_empty() {
             warn("custom outline clips its contents")
         }
         for child in n.children.iter().filter(|c| !c.p.hidden) {
-            let r = child.p.r;
-            if r.x < 0. || r.y < 0. || r.x + r.w > p.r.w + 0.01 || r.y + r.h > p.r.h + 0.01 {
+            let r = child.frame();
+            let outer = n.frame();
+            if r.x < 0. || r.y < 0. || r.x + r.w > outer.w + 0.01 || r.y + r.h > outer.h + 0.01 {
                 issues.push(format!(
                     "{} — extends past its section",
                     child.p.label.chars().take(32).collect::<String>()
@@ -223,14 +232,14 @@ pub fn checks(n: &Node) -> Vec<String> {
     visit(n, &mut out);
     out
 }
-fn write_node(n: &Node, out: &mut String, root: bool) {
+fn write_node(n: &Node, out: &mut String, root: bool, flow: bool) {
     use std::fmt::Write;
     let p = &n.p;
     if p.hidden {
         return;
     }
     if vector(n) {
-        out.push_str(&svg(p, root));
+        out.push_str(&svg(p, root, flow));
         return;
     }
     let mut r = p.r;
@@ -257,14 +266,42 @@ fn write_node(n: &Node, out: &mut String, root: bool) {
         .fill
         .map(|v| format!("#{v:06x}"))
         .unwrap_or_else(|| "transparent".into());
-    let mut css=format!("position:{};left:{}px;top:{}px;width:{}px;height:{}px;background:{};color:#{:06x};font:{} {}px 'Segoe UI',sans-serif;display:{};align-items:center;overflow:hidden;white-space:pre;box-sizing:border-box;padding:0;border:none;margin:0;box-shadow:{};",
- if root{"relative"}else{"absolute"},r.x,r.y,r.w,r.h,bg,p.ink,if p.strong{700}else{400},p.font,
- if p.hidden{"none"}else if p.kind==Section{"block"}else{"flex"},if p.border{"inset 0 0 0 1px #cedbd5"}else{"none"});
+    let mut css = String::new();
+    if flow {
+        css.push_str("position:relative;width:100%;min-width:0;align-self:start;");
+    } else {
+        let position = if root { "relative" } else { "absolute" };
+        write!(css, "position:{position};left:{}px;top:{}px;", r.x, r.y).unwrap();
+        if root && p.grid.is_some() {
+            write!(css, "width:100%;max-width:{}px;", r.w).unwrap()
+        } else {
+            write!(css, "width:{}px;", r.w).unwrap()
+        }
+    }
+    if let Some(grid) = p.grid {
+        css.push_str(&grid.css((!flow).then_some(r.w)));
+    } else {
+        let display = if p.kind == Section { "block" } else { "flex" };
+        let padding = if matches!(p.kind, Input | Select) {
+            "0 12px"
+        } else {
+            "0"
+        };
+        write!(
+            css,
+            "height:{}px;display:{display};align-items:center;padding:{padding};white-space:pre;",
+            r.h
+        )
+        .unwrap()
+    }
+    let shadow = if p.border {
+        "inset 0 0 0 1px #cedbd5"
+    } else {
+        "none"
+    };
+    write!(css,"background:{bg};color:#{:06x};font:{} {}px 'Segoe UI',sans-serif;overflow:hidden;box-sizing:border-box;border:none;margin:0;box-shadow:{shadow};",p.ink,if p.strong{700}else{400},p.font).unwrap();
     if p.kind == Button {
         css.push_str("justify-content:center;text-decoration:none;")
-    }
-    if matches!(p.kind, Input | Select) {
-        css.push_str("padding:0 12px;")
     }
     if !p.polygon.is_empty() {
         let points = p
@@ -285,6 +322,8 @@ fn write_node(n: &Node, out: &mut String, root: bool) {
         .replace(";display:", ";\n  display:")
         .replace(";box-sizing:", ";\n  box-sizing:")
         .replace(";border-radius:", ";\n  border-radius:")
+        .replace(";grid-template-columns:", ";\n  grid-template-columns:")
+        .replace(";gap:", ";\n  gap:")
         .replace(";clip-path:", ";\n  clip-path:");
     write!(out, "<{tag} style=\"{css}\"").unwrap();
     let binding = escape(&p.binding);
@@ -326,7 +365,7 @@ fn write_node(n: &Node, out: &mut String, root: bool) {
     for c in &n.children {
         if !c.p.hidden {
             out.push('\n');
-            write_node(c, out, false)
+            write_node(c, out, false, p.grid.is_some())
         }
     }
     if !n.children.is_empty() {
@@ -492,9 +531,9 @@ fn from_html(s: &str) -> Result<Node> {
             let mut n = Node::new(
                 kind,
                 rect(
-                    num("left", 12.),
+                    num("left", if css("width") == "100%" { 0. } else { 12. }),
                     num("top", y),
-                    num("width", width.max(16.)),
+                    num("width", num("max-width", width.max(16.))),
                     num("height", 44.),
                 ),
                 &label,
@@ -517,6 +556,13 @@ fn from_html(s: &str) -> Result<Node> {
             n.p.ink = color("color").unwrap_or(n.p.ink);
             n.p.font = num("font-size", if tag.as_ref() == "h1" { 34. } else { 16. });
             n.p.corners = [num("border-radius", 0.); 4];
+            if kind == Section && !css("grid-template-columns").is_empty() {
+                n.p.grid = crate::layout::Grid::parse(
+                    css("grid-template-columns"),
+                    css("gap"),
+                    css("padding"),
+                );
+            }
             n.p.hidden = css("display") == "none";
             if css("background") == "transparent" {
                 n.p.fill = None
@@ -590,7 +636,7 @@ fn from_html(s: &str) -> Result<Node> {
                 next = next.max(child.p.r.y + child.p.r.h + 10.);
                 n.children.push(child)
             }
-            if css("height").is_empty() {
+            if css("height").is_empty() || css("height") == "auto" {
                 n.p.r.h = next.max(60.)
             }
         }

@@ -43,5 +43,48 @@ const read=name=>fs.readFileSync(path.join(dir,name),'utf8');
   assert.deepEqual(await tab.evaluate(()=>Object.fromEntries(new FormData(document.querySelector('form')))),{user:'New name',category:'Work','opt-in':'Keep in touch',reply:'No'});
   await tab.getByRole('link',{name:'Continue'}).click();assert(tab.url().endsWith('#next'));
   console.log('PASS standalone HTML, reusable controls, SVG rescaling and '+geometry.length+' cubic segments. Maximum coordinate difference '+error.toFixed(5)+' CSS px.');
+  const layouts=JSON.parse(read('grid.json'));
+  let worst=0, boxes=0;
+  for(const source of ['grid.html','grid-reopened.html']){
+   const markup=read(source);
+   assert(!/<script|<canvas|data-fern|Hidden layer/.test(markup));
+   assert(markup.includes('repeat(auto-fit,minmax('));
+   await tab.setContent(markup);
+   for(const [width,expected] of Object.entries(layouts)){
+    await tab.setViewportSize({width:Number(width),height:912});
+    const actual=await tab.evaluate(()=>{
+     const nodes=document.querySelectorAll('main, main :is(section,div,button,a,svg,input)');
+     return {overflow:document.documentElement.scrollWidth-innerWidth,rects:[...nodes].map(n=>{
+      const r=n.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height}
+     })};
+    });
+    assert.equal(actual.overflow,0,source+' overflow at '+width);
+    assert.equal(actual.rects.length,expected.length);
+    actual.rects.forEach((r,i)=>{
+     boxes++;
+     for(const k of ['x','y','w','h']){
+      const delta=Math.abs(r[k]-expected[i][k]);worst=Math.max(worst,delta);
+      assert(delta<0.15,source+' width '+width+' item '+i+' '+k+' expected '+expected[i][k]+' observed '+r[k]);
+     }
+    });
+    if([390,768,1200].includes(+width)&&source==='grid.html'){
+     await tab.screenshot({path:path.join(dir,'browser-grid-'+width+'.png'),fullPage:true});
+     await tab.getByPlaceholder('Your name').fill('Test user');
+     assert.equal(await tab.getByPlaceholder('Your name').inputValue(),'Test user');
+     await tab.evaluate(()=>window.scrollTo(0,0));
+    }
+   }
+  }
+  console.log('PASS '+boxes+' boxes across '+Object.keys(layouts).length+' widths on export and reimport. Maximum difference '+worst.toFixed(4)+' CSS px.');
+  await tab.setContent(read('starter.html'));
+  for(const [width,count] of [[1200,3],[768,2],[390,1]]){
+   await tab.setViewportSize({width,height:860});
+   const sizes=await tab.locator('main > section').evaluateAll(cards=>cards.map(c=>c.getBoundingClientRect().top));
+   assert.equal(sizes.length,6);
+   assert.equal(sizes.filter(y=>y===sizes[0]).length,count);
+   const choice=tab.getByRole('checkbox',{name:'Select Fern'});
+   await choice.check();assert(await choice.isChecked());await choice.uncheck();
+  }
+  console.log('PASS responsive starter, three device sizes and native HTML checkboxes');
  }finally{await browser.close()}
 })()

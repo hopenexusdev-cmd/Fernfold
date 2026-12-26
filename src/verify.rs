@@ -112,6 +112,95 @@ pub fn assets(dir: &File, p: &mut Paint) -> formats::Result<()> {
     std::fs::write(dir.join("card.html"), ui.output())?;
     Ok(())
 }
+pub fn responsive(dir: &File, p: &mut Paint) -> formats::Result<()> {
+    use crate::layout::Grid;
+    let mut board = blank();
+    board.p.grid = Some(Grid::default());
+    board.p.fill = Some(0xeff4f0);
+    for (i, name) in ["Fern", "Clover", "Orchid", "Oak", "Iris"]
+        .iter()
+        .enumerate()
+    {
+        let mut card = Node::new(Kind::Section, rect(20., 30., 340., 320.), name);
+        card.p.grid = Some(Grid {
+            minimum: 210,
+            padding: 14,
+            gap: 12,
+        });
+        let mut poster = Node::new(Kind::Box, rect(0., 0., 304., 140.), "Tile");
+        poster.p.fill = Some([0xbbe098, 0xffbaa1, 0xbbb0ea, 0x8bcfba, 0xffd58b][i]);
+        card.children.push(poster);
+        let mut title = Node::new(Kind::Text, rect(0., 0., 240., 36.), name);
+        title.p.strong = true;
+        card.children.push(title);
+        if i == 1 {
+            let mut c =
+                crate::curves::stroke(&[(0., 16.), (80., 1.), (154., 42.), (212., 20.)], 1.)
+                    .unwrap();
+            c.p.smooth(true);
+            card.children.push(c)
+        }
+        let mut control = Node::new(
+            if i == 2 { Kind::Input } else { Kind::Button },
+            rect(0., 0., 230., 44.),
+            if i == 2 { "Your name" } else { "View details" },
+        );
+        control.p.binding = if i == 2 { "username" } else { "#details" }.into();
+        card.children.push(control);
+        board.children.push(card);
+    }
+    let mut hidden = Node::new(Kind::Text, rect(0., 0., 250., 42.), "Hidden layer");
+    hidden.p.hidden = true;
+    board.children.insert(1, hidden);
+    let file = dir.join("grid.fern");
+    formats::save(&file, &board)?;
+    let mut ui = Studio::new(formats::open(&file)?);
+    if ui.scene.root != board {
+        return Err("Grid project round trip failed".into());
+    }
+    ui.action(Action::Source(2));
+    let html = ui.output();
+    let page = dir.join("grid.html");
+    std::fs::write(&page, &html)?;
+    let loaded = formats::open(&page)?;
+    if loaded.p.grid != board.p.grid || loaded.children[0].p.grid != board.children[0].p.grid {
+        return Err("Grid CSS did not reimport".into());
+    }
+    std::fs::write(dir.join("grid-reopened.html"), formats::page(&loaded))?;
+    fn bounds(n: &Node, base: Point, out: &mut Vec<Rect>) {
+        if n.p.hidden {
+            return;
+        }
+        let r = n.frame().at(base);
+        out.push(r);
+        for child in &n.children {
+            bounds(child, r.pos(), out)
+        }
+    }
+    let mut expected = serde_json::Map::new();
+    for width in [1440, 1200, 912, 911, 768, 617, 616, 615, 390, 320] {
+        ui.action(Action::Viewport(width));
+        if ui.scene.revision != 0 || ui.output() != html {
+            return Err("Preview mutated the design".into());
+        }
+        let mut items = vec![];
+        bounds(&ui.scene.root, (0., 0.), &mut items);
+        expected.insert(width.to_string(), serde_json::to_value(items)?);
+        if matches!(width, 1200 | 768 | 390) {
+            ui.draw(p, None);
+            p.snapshot(&dir.join(format!("grid-{width}.png")));
+        }
+    }
+    std::fs::write(dir.join("grid.json"), serde_json::to_vec(&expected)?)?;
+    let mut demo = Studio::new(crate::layout::starter());
+    std::fs::write(dir.join("starter.html"), formats::page(&demo.scene.root))?;
+    for width in [0, 390] {
+        demo.action(Action::Viewport(width));
+        demo.draw(p, None);
+        p.snapshot(&dir.join(format!("starter-{width}.png")));
+    }
+    Ok(())
+}
 pub fn mixed(p: &mut Paint) -> f64 {
     let mut root = blank();
     for i in 0..1000 {
@@ -189,6 +278,32 @@ pub unsafe fn window(h: HWND) -> formats::Result<()> {
     button(Action::Copy)?;
     button(Action::Paste)?;
     button(Action::Remove)?;
+    button(Action::Board)?;
+    button(Action::Layout(true))?;
+    button(Action::Viewport(390))?;
+    button(Action::Edit(Field::Gap))?;
+    let input = update(|s| s.field.map(|(e, _)| e)).ok_or("Missing gap input")?;
+    SetWindowTextW(input, w!("24"));
+    SendMessageW(h, WM_APP, 1, 0);
+    if !update(|s| s.ui.scene.root.frame().w == 390. && s.ui.scene.root.p.grid.unwrap().gap == 24) {
+        return Err("Native grid settings failed".into());
+    }
+    button(Action::Undo)?;
+    button(Action::Redo)?;
+    button(Action::Preview)?;
+    let rev = update(|s| s.ui.scene.revision);
+    button(Action::Edit(Field::ViewWidth))?;
+    let input = update(|s| s.field.map(|(e, _)| e)).ok_or("Missing width input")?;
+    SetWindowTextW(input, w!("615"));
+    SendMessageW(h, WM_APP, 1, 0);
+    if !update(|s| s.ui.scene.root.frame().w == 615. && s.ui.scene.revision == rev) {
+        return Err("Width preview modified the document".into());
+    }
+    button(Action::Viewport(768))?;
+    if update(|s| s.ui.scene.root.frame().w) != 768. {
+        return Err("Native tablet preview failed".into());
+    }
+    button(Action::Preview)?;
     SendMessageW(h, WM_TIMER, 1, 0);
     if !update(|s| formats::open(&s.recovery).ok().as_ref() == Some(&s.ui.scene.root)) {
         return Err("Native recovery mismatch".into());

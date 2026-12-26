@@ -22,10 +22,15 @@ pub enum Field {
     Font,
     Radius,
     Binding,
+    Minimum,
+    Gap,
+    Padding,
+    ViewWidth,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     New,
+    NewGrid,
     Open,
     Save,
     SaveAs,
@@ -33,6 +38,8 @@ pub enum Action {
     CopyCode,
     SaveCode,
     Code,
+    Layout(bool),
+    Viewport(u16),
     Source(u8),
     Browser,
     CheckPage,
@@ -88,6 +95,7 @@ struct Drag {
     kind: Grip,
     origin: Point,
     moved: bool,
+    reorder: Option<usize>,
 }
 pub struct Studio {
     pub scene: Scene,
@@ -106,6 +114,7 @@ pub struct Studio {
     pub layers_scroll: i32,
     layer_count: i32,
     pub right_scroll: f32,
+    scroll_limit: f32,
     drag: Option<Drag>,
     clipboard: Option<Node>,
     focus: Option<(Path, Point, f32)>,
@@ -146,6 +155,7 @@ impl Studio {
             layers_scroll: 0,
             layer_count: 0,
             right_scroll: 0.,
+            scroll_limit: 0.,
             drag: None,
             clipboard: None,
             focus: None,
@@ -179,20 +189,50 @@ impl Studio {
         } else {
             0.
         };
+        let strip = if self.scene.root.p.grid.is_some() {
+            40.
+        } else {
+            0.
+        };
         self.area = rect(
             left,
-            98.,
+            98. + strip,
             (w - left - right).max(1.),
-            (h - 130. - code_height).max(1.),
+            (h - 130. - code_height - strip).max(1.),
         );
         self.focus = None;
-        self.fit()
+        self.frame_viewport()
+    }
+    fn frame_viewport(&mut self) {
+        self.fit();
+        if self.scene.root.p.grid.is_some() && self.scene.viewport != 0 {
+            let board = self.scene.root.frame();
+            self.zoom = ((self.area.w - 48.) / board.w).clamp(0.03, 1.);
+            self.center(board);
+            self.origin.1 = self.origin.1.max(self.area.y + 18.);
+        }
+    }
+    // Reveal only a newly chosen layer, never scroll on hover or plain canvas selection.
+    fn reveal_grid_item(&mut self) {
+        if self.scene.root.p.grid.is_none() || self.scene.selected.is_empty() {
+            return;
+        }
+        let r = self.selection();
+        let view = self.area;
+        if r.y < view.y || r.y + r.h > view.y + view.h {
+            self.origin.1 += if r.h >= view.h - 32. || r.y < view.y {
+                view.y + 16. - r.y
+            } else {
+                view.y + view.h - 16. - r.y - r.h
+            };
+        }
     }
     pub fn fit(&mut self) {
-        self.zoom = ((self.area.w - 64.) / self.scene.root.p.r.w)
-            .min((self.area.h - 54.) / self.scene.root.p.r.h)
+        let board = self.scene.root.frame();
+        self.zoom = ((self.area.w - 64.) / board.w)
+            .min((self.area.h - 54.) / board.h)
             .clamp(0.03, 2.);
-        self.center(self.scene.root.p.r)
+        self.center(board)
     }
     fn center(&mut self, r: Rect) {
         let a = self.area;
@@ -261,7 +301,9 @@ impl Studio {
         let n = self.scene.current();
         match self.source {
             2 => crate::formats::page(&self.scene.root),
-            0 if !self.scene.selected.is_empty() => crate::formats::placed(n),
+            0 if !self.scene.selected.is_empty() => {
+                crate::formats::in_parent(n, self.scene.in_grid())
+            }
             _ => crate::formats::component(n),
         }
     }
@@ -299,11 +341,21 @@ impl Studio {
             return vec![];
         }
         match self.mode {
+            Mode::Resize if self.scene.in_grid() => vec![],
+            Mode::Resize if p.grid.is_some() => [3, 7]
+                .into_iter()
+                .map(|i| (r.edge(i), Grip::Resize(i)))
+                .collect(),
             Mode::Resize => (0..8).map(|i| (r.edge(i), Grip::Resize(i))).collect(),
             Mode::Round => (0..4)
                 .map(|i| {
                     let (x, y) = r.edge(i * 2);
-                    let d = (10. + p.corners[i] * self.zoom * 0.6).min(r.w.min(r.h) * 0.35);
+                    let scale = if self.scene.in_grid() && p.kind == Box {
+                        r.w / p.r.w
+                    } else {
+                        self.zoom
+                    };
+                    let d = (10. + p.corners[i] * scale * 0.6).min(r.w.min(r.h) * 0.35);
                     (
                         (
                             x + if i == 0 || i == 3 { d } else { -d },
@@ -423,6 +475,7 @@ impl Studio {
             kind,
             origin: self.origin,
             moved: false,
+            reorder: None,
         })
     }
     pub fn moving(&mut self, point: Point, shift: bool) -> Option<Rect> {
@@ -471,6 +524,8 @@ impl Studio {
             return Some(dirty);
         }
         let before = self.selection();
+        let pointer = self.board_point(point);
+        let managed = self.scene.in_grid();
         let d = self.drag.as_mut().unwrap();
         let dx = point.0 - d.start.0;
         let dy = point.1 - d.start.1;
@@ -480,6 +535,16 @@ impl Studio {
         d.moved = true;
         if d.kind == Grip::Pan {
             self.origin = (d.origin.0 + dx, d.origin.1 + dy);
+            return Some(self.area);
+        }
+        if managed && d.kind == Grip::Move {
+            let (&selected, parent) = self.scene.selected.split_last().unwrap();
+            let group = self.scene.root.get(parent).unwrap();
+            let outer = self.scene.root.world(parent);
+            d.reorder = group.children.iter().enumerate().find_map(|(i, c)| {
+                (i != selected && !c.p.hidden && c.frame().at(outer.pos()).contains(pointer))
+                    .then_some(i)
+            });
             return Some(self.area);
         }
         let step = if self.snap { 8. } else { 1. };
@@ -512,7 +577,12 @@ impl Studio {
             }
             Grip::Round(i) => {
                 let delta = (if i < 2 { y } else { -y }) + (if i == 0 || i == 3 { x } else { -x });
-                let radius = (d.initial.corners[i] + delta / 1.2)
+                let ratio = if managed && p.kind == Box {
+                    r.w * self.zoom / before.w
+                } else {
+                    1.
+                };
+                let radius = (d.initial.corners[i] + delta * ratio / 1.2)
                     .round()
                     .clamp(0., r.w.min(r.h) / 2.);
                 p.corners = d.initial.corners;
@@ -524,8 +594,8 @@ impl Studio {
             }
             Grip::Control(_, _) | Grip::Vertex(_) if p.kind == Ink => {
                 p.clone_from(&d.initial);
-                let dx = dx / self.zoom / p.r.w;
-                let dy = dy / self.zoom / p.r.h;
+                let dx = dx / if managed { before.w } else { r.w * self.zoom };
+                let dy = dy / if managed { before.h } else { r.h * self.zoom };
                 let adjust = |v: &mut Point| {
                     v.0 += dx;
                     v.1 += dy
@@ -543,7 +613,17 @@ impl Studio {
                     }
                     _ => (),
                 }
-                p.frame_ink()
+                if managed {
+                    // Grid items retain their viewBox while handles move inside it.
+                    let sx = (p.font / 2. / p.r.w).min(0.5);
+                    let sy = (p.font / 2. / p.r.h).min(0.5);
+                    for q in p.polygon.iter_mut().chain(p.controls.iter_mut().flatten()) {
+                        q.0 = q.0.clamp(sx, 1. - sx);
+                        q.1 = q.1.clamp(sy, 1. - sy);
+                    }
+                } else {
+                    p.frame_ink()
+                }
             }
             Grip::Vertex(_) | Grip::Middle(_) => {
                 if p.polygon.is_empty() {
@@ -562,6 +642,10 @@ impl Studio {
             _ => (),
         }
         self.scene.constrain();
+        if self.scene.current().p.grid.is_some() {
+            self.scene.layout();
+            return Some(self.area);
+        }
         Some(before.union(self.selection()).pad(12.))
     }
     pub fn finish(&mut self, cancel: bool) {
@@ -593,7 +677,12 @@ impl Studio {
                     self.origin = d.origin
                 }
             } else if cancel {
-                *self.scene.props() = d.original.unwrap_or(d.initial)
+                *self.scene.props() = d.original.unwrap_or(d.initial);
+                self.scene.layout()
+            } else if let Some(i) = d.reorder {
+                self.scene
+                    .execute(crate::scene::Edit::Move(self.scene.selected.clone(), i));
+                self.folded.clear()
             } else {
                 self.scene.changed(d.original.unwrap_or(d.initial))
             }
@@ -648,7 +737,7 @@ impl Studio {
             self.layers_scroll = (self.layers_scroll - (delta * 3.) as i32)
                 .clamp(0, self.layer_count.saturating_sub(1).max(0))
         } else if pt.0 > self.area.x + self.area.w {
-            self.right_scroll = (self.right_scroll - delta * 48.).clamp(0., (980. - self.h).max(0.))
+            self.right_scroll = (self.right_scroll - delta * 48.).clamp(0., self.scroll_limit)
         } else if ctrl {
             self.zoom_at(self.zoom * 1.15f32.powf(delta), pt)
         } else {
@@ -661,6 +750,12 @@ impl Studio {
             || self.scene.selected.is_empty()
             || self.scene.current().p.locked
         {
+            return;
+        }
+        if self.scene.in_grid() {
+            self.scene.arrange(if x + y > 0. { 1 } else { -1 });
+            self.hover = None;
+            self.reveal_grid_item();
             return;
         }
         let before = self.scene.current().p.clone();
@@ -715,6 +810,10 @@ impl Studio {
         };
         let node = Node::new(k, rect(pos.0, pos.1, size.0.min(dest.p.r.w), size.1), label);
         self.scene.add(parent, node);
+        if self.scene.root.p.grid.is_some() && self.focus.is_none() {
+            self.frame_viewport();
+            self.reveal_grid_item()
+        }
         self.pen = false;
         self.pan = false;
         self.hover = None;
@@ -736,6 +835,16 @@ impl Studio {
         let nice = |n: f32| ((n * 100.).round() / 100.).to_string();
         let p = &self.scene.current().p;
         match f {
+            Field::ViewWidth => {
+                if self.scene.viewport == 0 {
+                    nice(self.scene.root.p.r.w)
+                } else {
+                    self.scene.viewport.to_string()
+                }
+            }
+            Field::Minimum => p.grid.unwrap_or_default().minimum.to_string(),
+            Field::Gap => p.grid.unwrap_or_default().gap.to_string(),
+            Field::Padding => p.grid.unwrap_or_default().padding.to_string(),
             Field::Binding => p.binding.clone(),
             Field::Label => p.label.clone(),
             Field::X => nice(p.r.x),
@@ -747,6 +856,14 @@ impl Studio {
         }
     }
     pub fn update(&mut self, f: Field, value: String) {
+        if f == Field::ViewWidth {
+            if let Ok(width) = value.trim().parse::<u16>() {
+                self.action(Viewport(width.clamp(160, 8192)))
+            } else {
+                self.status = "Enter a width between 160 and 8192 px".into()
+            }
+            return;
+        }
         let old = self.scene.current().p.clone();
         let p = self.scene.props();
         if f == Field::Binding {
@@ -756,6 +873,15 @@ impl Studio {
         } else if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()) {
             let size = v.clamp(4., 32000.);
             match f {
+                Field::Minimum if p.grid.is_some() => {
+                    p.grid.as_mut().unwrap().minimum = v.round().clamp(32., 4096.) as u16
+                }
+                Field::Gap if p.grid.is_some() => {
+                    p.grid.as_mut().unwrap().gap = v.round().clamp(0., 256.) as u16
+                }
+                Field::Padding if p.grid.is_some() => {
+                    p.grid.as_mut().unwrap().padding = v.round().clamp(0., 128.) as u16
+                }
                 Field::X => p.r.x = v.clamp(-32000., 32000.),
                 Field::Y => p.r.y = v.clamp(-32000., 32000.),
                 Field::W => p.r.w = size,
@@ -770,8 +896,11 @@ impl Studio {
             }
         }
         self.scene.changed(old);
-        if self.scene.selected.is_empty() {
-            self.fit()
+        if self.scene.selected.is_empty()
+            || matches!(f, Field::Minimum | Field::Gap | Field::Padding)
+        {
+            self.frame_viewport();
+            self.reveal_grid_item()
         }
     }
     pub fn action(&mut self, cmd: Action) {
@@ -782,7 +911,8 @@ impl Studio {
         if before.locked
             && !matches!(
                 cmd,
-                Code | Source(_)
+                Code | Viewport(_)
+                    | Source(_)
                     | Lock
                     | Pick(_)
                     | Board
@@ -807,7 +937,22 @@ impl Studio {
             self.folded.clear()
         }
         self.hover = None;
+        let was_grid = self.scene.root.p.grid.is_some();
+        let revision = self.scene.revision;
+        let fit_after = matches!(cmd, Layout(_) | Undo | Redo);
         match cmd {
+            Viewport(width) => {
+                self.scene.viewport = width;
+                self.scene.layout();
+                self.unfocus();
+                self.frame_viewport()
+            }
+            Layout(on) if before.kind == Section && before.grid.is_some() != on => {
+                self.scene.props().grid = on.then(crate::layout::Grid::default);
+                self.scene.changed(before);
+                self.mode = Mode::Resize;
+                self.right_scroll = 0.;
+            }
             Code => {
                 self.code = !self.code;
                 self.size(self.w, self.h)
@@ -819,7 +964,8 @@ impl Studio {
             Pick(p) => {
                 self.pan = false;
                 self.pen = false;
-                self.select(p)
+                self.select(p);
+                self.reveal_grid_item()
             }
             Board => {
                 self.unfocus();
@@ -862,7 +1008,7 @@ impl Studio {
             }
             Actual => {
                 self.zoom = 1.;
-                self.center(self.scene.root.p.r)
+                self.center(self.scene.root.frame())
             }
             Focus if !root => {
                 if self.focus.is_some() {
@@ -904,11 +1050,16 @@ impl Studio {
                     let r = self.scene.root.world(&parent);
                     c.p.r.x = (c.p.r.x + 16.).min((r.w - c.p.r.w).max(0.));
                     c.p.r.y = (c.p.r.y + 16.).min((r.h - c.p.r.h).max(0.));
-                    if c.p.kind == Section && (c.p.r.w > r.w || c.p.r.h > r.h) {
+                    if c.p.kind == Section
+                        && c.p.grid.is_none()
+                        && self.scene.root.get(&parent).unwrap().p.grid.is_none()
+                        && (c.p.r.w > r.w || c.p.r.h > r.h)
+                    {
                         self.status = "Section too large. Enlarge the destination first.".into();
                         return;
                     }
                     self.scene.add(parent, c);
+                    self.reveal_grid_item();
                     self.code_scroll = 0;
                     self.mode = Mode::Resize
                 }
@@ -917,7 +1068,10 @@ impl Studio {
                 self.scene.remove();
                 self.mode = Mode::Resize
             }
-            Arrange(dir) => self.scene.arrange(dir),
+            Arrange(dir) => {
+                self.scene.arrange(dir);
+                self.reveal_grid_item()
+            }
             SetMode(mode) => {
                 self.pen = false;
                 self.pan = false;
@@ -970,6 +1124,14 @@ impl Studio {
                 self.scene.changed(before)
             }
         }
+        if was_grid != self.scene.root.p.grid.is_some() {
+            self.scene.viewport = 0;
+            self.scene.layout();
+            self.size(self.w, self.h)
+        } else if revision != self.scene.revision && fit_after && self.focus.is_none() {
+            self.frame_viewport();
+            self.reveal_grid_item()
+        }
     }
     pub fn escape(&mut self) {
         if self.dragging() {
@@ -999,7 +1161,12 @@ fn points(p: &Props) -> &[Point] {
 // throughout a gesture. Children share the parent clip and coordinate system.
 fn render_node(p: &mut Paint, n: &Node, base: Point, s: f32, dirty: Rect, rectangular: bool) {
     let v = &n.p;
-    let r = v.r.scale(s).at(base);
+    let r = n.frame().scale(s).at(base);
+    let s = if matches!(v.kind, Box | Ellipse | Ink) {
+        s * n.frame().w / v.r.w
+    } else {
+        s
+    };
     if v.hidden || !r.touches(dirty) {
         return;
     }
@@ -1098,10 +1265,26 @@ impl Studio {
             }
             y += 20.
         }
-        let board = self.project(self.scene.root.p.r);
+        let board = self.project(self.scene.root.frame());
         p.stroke(board.pad(1.), 0xcad7d0);
         render_node(p, &self.scene.root, self.origin, self.zoom, dirty, true);
         if !self.preview {
+            if let Some(target) = self.drag.as_ref().and_then(|d| d.reorder) {
+                let mut path = self.scene.selected.clone();
+                *path.last_mut().unwrap() = target;
+                let r = self.project(self.scene.root.world(&path));
+                p.stroke(r, GREEN);
+                p.stroke(r.pad(2.), GREEN);
+                p.round(rect(r.x, r.y, 76., 23.), 4., GREEN);
+                p.text(
+                    rect(r.x, r.y, 76., 23.),
+                    "Move here",
+                    12.,
+                    WHITE,
+                    true,
+                    true,
+                )
+            }
             if let Some(path) = &self.hover {
                 if self.scene.root.get(path).is_some() {
                     p.stroke(self.project(self.scene.root.world(path)), 0x6f87d7)
@@ -1204,6 +1387,7 @@ impl Studio {
                 r.y + 6.,
                 r.x + r.w - left - 20.,
                 match self.source {
+                    0 if self.scene.in_grid() => "Grid item",
                     0 => "Position included",
                     1 => "Portable component",
                     _ => "Complete document",
@@ -1361,6 +1545,57 @@ impl Studio {
             ],
         );
         p.stroke(rect(-1., 56., w + 2., 42.), LINE);
+        if let Some(grid) = self.scene.root.p.grid {
+            let board = self.scene.root.frame();
+            let count = self
+                .scene
+                .root
+                .children
+                .iter()
+                .filter(|c| !c.p.hidden)
+                .count();
+            let cols = grid.columns(board.w, count);
+            p.fill(rect(a.x, 98., a.w, 40.), WHITE);
+            let choice = self.scene.viewport;
+            let width = if a.w > 590. { 266. } else { 211. };
+            self.row(
+                p,
+                rect(a.x + 10., 103., width, 29.),
+                &[
+                    ("Desktop", Viewport(0), choice == 0),
+                    ("Tablet", Viewport(768), choice == 768),
+                    ("Phone", Viewport(390), choice == 390),
+                ],
+            );
+            let size = self.field(Field::ViewWidth);
+            self.button(
+                p,
+                rect(a.x + width + 20., 103., 82., 29.),
+                &format!("{size} px"),
+                Edit(Field::ViewWidth),
+                !matches!(choice, 0 | 768 | 390),
+            );
+            let info = if a.w < 590. {
+                format!("{cols} col")
+            } else {
+                format!(
+                    "{:.0} × {:.0}   /   {} {}",
+                    board.w,
+                    board.h,
+                    cols,
+                    if cols == 1 { "column" } else { "columns" }
+                )
+            };
+            p.label(
+                a.x + width + 112.,
+                105.,
+                a.w - width - 120.,
+                &info,
+                MUTED,
+                false,
+            );
+            p.line((a.x, 137.), (a.x + a.w, 137.), LINE);
+        }
         if !self.preview {
             p.fill(rect(0., 98., a.x, h - 98.), WHITE);
             p.fill(rect(a.x + a.w, 98., w - a.w - a.x, h - 98.), WHITE);
@@ -1388,7 +1623,11 @@ impl Studio {
             13.,
             150.,
             w - 25.,
-            "Front first within each group",
+            if self.scene.root.p.grid.is_some() {
+                "Grid items in reading order"
+            } else {
+                "Front first within free groups"
+            },
             MUTED,
             false,
         );
@@ -1405,7 +1644,13 @@ impl Studio {
             limit: f32,
         }
         fn visit(t: &mut Tree, p: &mut Paint, n: &Node, path: &mut Path, row: &mut i32) {
-            for (i, child) in n.children.iter().enumerate().rev() {
+            for slot in 0..n.children.len() {
+                let i = if n.p.grid.is_some() {
+                    slot
+                } else {
+                    n.children.len() - 1 - slot
+                };
+                let child = &n.children[i];
                 let v = &child.p;
                 if t.sections && v.kind != Section {
                     continue;
@@ -1519,6 +1764,7 @@ impl Studio {
         let v = self.scene.current().p.clone();
         p.clip(rect(x, 98., w, self.h - 130.));
         let start = self.buttons.len();
+        let managed = self.scene.in_grid();
         let mut y = 112. - self.right_scroll;
         let left = x + 14.;
         let width = w - 28.;
@@ -1563,6 +1809,58 @@ impl Studio {
         };
         field(p, self, span(y), Field::Label, "");
         y += 42.;
+        if v.kind == Section {
+            p.label(left, y, width, "Layout", INK, true);
+            y += 29.;
+            self.row(
+                p,
+                span(y),
+                &[
+                    ("Free", Layout(false), v.grid.is_none()),
+                    ("Auto grid", Layout(true), v.grid.is_some()),
+                ],
+            );
+            y += 38.;
+            if let Some(grid) = v.grid {
+                for (title, f) in [
+                    ("Min column", Field::Minimum),
+                    ("Gap", Field::Gap),
+                    ("Padding", Field::Padding),
+                ] {
+                    p.label(left, y + 2., width * 0.55, title, MUTED, false);
+                    field(
+                        p,
+                        self,
+                        rect(left + width * 0.56, y, width * 0.44, 31.),
+                        f,
+                        "px",
+                    );
+                    y += 36.;
+                }
+                let node = self.scene.current();
+                let total = node.children.iter().filter(|c| !c.p.hidden).count();
+                let columns = grid.columns(node.frame().w, total);
+                let msg = format!(
+                    "{} visible  /  {} {}  /  {:.0} px high",
+                    total,
+                    columns,
+                    if columns == 1 { "col" } else { "cols" },
+                    node.frame().h
+                );
+                p.text(span(y), &msg, 12., GREEN, false, false);
+                y += 34.;
+            } else if root {
+                p.text(
+                    span(y),
+                    "Auto grid reflows items to fit the screen.",
+                    12.,
+                    MUTED,
+                    false,
+                    false,
+                );
+                y += 34.;
+            }
+        }
         if matches!(v.kind, Button | Input | Radio | Check | Select) {
             p.label(
                 left,
@@ -1602,7 +1900,11 @@ impl Studio {
             left,
             y,
             width,
-            if root {
+            if managed {
+                "Grid item"
+            } else if root && v.grid.is_some() {
+                "Maximum page width"
+            } else if root {
                 "Dimensions"
             } else {
                 "Position & size"
@@ -1612,14 +1914,58 @@ impl Studio {
         );
         y += 31.;
         let half = (width - 6.) / 2.;
-        if !root {
+        if !root && !managed {
             field(p, self, rect(left, y, half, 31.), Field::X, "X");
             field(p, self, rect(left + half + 6., y, half, 31.), Field::Y, "Y");
             y += 37.
         }
-        field(p, self, rect(left, y, half, 31.), Field::W, "W");
-        field(p, self, rect(left + half + 6., y, half, 31.), Field::H, "H");
-        y += 43.;
+        if managed {
+            let r = self.scene.current().frame();
+            p.text(
+                span(y),
+                &format!("{:.1} × {:.1} px   /   Drag to reorder", r.w, r.h),
+                12.,
+                GREEN,
+                false,
+                false,
+            );
+            y += 32.;
+            self.row(
+                p,
+                span(y),
+                &[
+                    ("Earlier", Arrange(-1), false),
+                    ("Later", Arrange(1), false),
+                ],
+            );
+            y += 37.;
+            if v.grid.is_none() && !crate::formats::vector(self.scene.current()) {
+                p.label(left, y + 1., half, "Height", MUTED, false);
+                field(
+                    p,
+                    self,
+                    rect(left + half + 6., y, half, 31.),
+                    Field::H,
+                    "px",
+                );
+                y += 38.;
+            }
+        } else {
+            field(p, self, rect(left, y, half, 31.), Field::W, "W");
+            if v.grid.is_none() {
+                field(p, self, rect(left + half + 6., y, half, 31.), Field::H, "H");
+            } else {
+                p.label(
+                    left + half + 10.,
+                    y + 2.,
+                    half - 6.,
+                    "Auto height",
+                    MUTED,
+                    false,
+                );
+            }
+            y += 43.;
+        }
         if v.kind == Ink {
             p.label(left, y, width, "Vector path", INK, true);
             y += 30.;
@@ -1627,7 +1973,11 @@ impl Studio {
                 p,
                 span(y),
                 &[
-                    ("Resize", SetMode(Mode::Resize), self.mode == Mode::Resize),
+                    (
+                        if managed { "Order" } else { "Resize" },
+                        SetMode(Mode::Resize),
+                        self.mode == Mode::Resize,
+                    ),
                     ("Points", SetMode(Mode::Shape), self.mode == Mode::Shape),
                 ],
             );
@@ -1657,7 +2007,11 @@ impl Studio {
                 p,
                 span(y),
                 &[
-                    ("Resize", SetMode(Mode::Resize), self.mode == Mode::Resize),
+                    (
+                        if managed { "Order" } else { "Resize" },
+                        SetMode(Mode::Resize),
+                        self.mode == Mode::Resize,
+                    ),
                     ("Corners", SetMode(Mode::Round), self.mode == Mode::Round),
                     ("Points", SetMode(Mode::Shape), self.mode == Mode::Shape),
                 ],
@@ -1705,6 +2059,8 @@ impl Studio {
         if root {
             self.button(p, span(y), "Paste on board", Paste, false);
             y += 52.;
+            self.button(p, span(y), "New responsive example", NewGrid, true);
+            y += 40.;
             p.label(left, y, width, "Native design surface", INK, true);
             for (i, t) in [
                 "Drag an insert tool onto the board.",
@@ -1741,46 +2097,48 @@ impl Studio {
                 y -= 34.
             }
             y += 42.;
-            p.label(left, y, width, "Arrange", INK, true);
-            y += 30.;
-            self.row(
-                p,
-                span(y),
-                &[
-                    ("To front", Arrange(100000), false),
-                    ("To back", Arrange(-100000), false),
-                ],
-            );
-            y += 36.;
-            self.row(
-                p,
-                span(y),
-                &[
-                    ("Forward", Arrange(1), false),
-                    ("Backward", Arrange(-1), false),
-                ],
-            );
-            y += 36.;
-            self.row(
-                p,
-                span(y),
-                &[
-                    ("Left", Align(0), false),
-                    ("Center", Align(1), false),
-                    ("Right", Align(2), false),
-                ],
-            );
-            y += 36.;
-            self.row(
-                p,
-                span(y),
-                &[
-                    ("Top", Align(3), false),
-                    ("Middle", Align(4), false),
-                    ("Bottom", Align(5), false),
-                ],
-            );
-            y += 36.;
+            if !managed {
+                p.label(left, y, width, "Arrange", INK, true);
+                y += 30.;
+                self.row(
+                    p,
+                    span(y),
+                    &[
+                        ("To front", Arrange(100000), false),
+                        ("To back", Arrange(-100000), false),
+                    ],
+                );
+                y += 36.;
+                self.row(
+                    p,
+                    span(y),
+                    &[
+                        ("Forward", Arrange(1), false),
+                        ("Backward", Arrange(-1), false),
+                    ],
+                );
+                y += 36.;
+                self.row(
+                    p,
+                    span(y),
+                    &[
+                        ("Left", Align(0), false),
+                        ("Center", Align(1), false),
+                        ("Right", Align(2), false),
+                    ],
+                );
+                y += 36.;
+                self.row(
+                    p,
+                    span(y),
+                    &[
+                        ("Top", Align(3), false),
+                        ("Middle", Align(4), false),
+                        ("Bottom", Align(5), false),
+                    ],
+                );
+                y += 36.;
+            }
             self.row(
                 p,
                 span(y),
@@ -1790,6 +2148,8 @@ impl Studio {
                 ],
             )
         }
+        self.scroll_limit =
+            (y + self.right_scroll + if root { 215. } else { 86. } - self.h).max(0.);
         let mut i = 0;
         self.buttons.retain(|(r, _)| {
             i += 1;
@@ -1800,6 +2160,42 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grid_drag_and_preview() {
+        let mut u = Studio::new(blank());
+        u.action(Add(Button));
+        u.update(Field::Label, "First".into());
+        u.action(Add(Input));
+        u.action(Board);
+        let before = u.scene.root.clone();
+        u.action(Layout(true));
+        let rev = u.scene.revision;
+        for w in [768, 390, 0] {
+            u.action(Viewport(w));
+            assert_eq!(u.scene.revision, rev)
+        }
+        let start = u.project(u.scene.root.world(&[0]));
+        let end = u.project(u.scene.root.world(&[1]));
+        let press = (start.x + 12., start.y + 12.);
+        let drop = (end.x + 15., end.y + 12.);
+        u.down(press, false, false);
+        u.moving(drop, false);
+        u.finish(true);
+        assert_eq!(u.scene.revision, rev);
+        u.down(press, false, false);
+        u.moving(drop, false);
+        u.finish(false);
+        assert_eq!(u.scene.selected, [1]);
+        assert_eq!(u.scene.current().p.label, "First");
+        u.action(Undo);
+        u.action(Undo);
+        assert_eq!(u.scene.root, before);
+        assert_eq!(u.scene.root.frame(), before.p.r);
+        u.action(Redo);
+        assert!(u.scene.root.p.grid.is_some());
+        u.action(Pick(vec![0]));
+        assert!(crate::formats::page(&u.scene.root).contains(&u.output()));
+    }
     #[test]
     fn selection_code_and_keyboard() {
         let mut u = Studio::new(blank());
