@@ -1,0 +1,16 @@
+/target/
+/.cargo-cache/
+/.temp/
+/recovery/
+*.log
+/Studio/
+/Studio-Test/
+/assets/screens.json
+/assets/local.js
+/docs/Canvas.png
+*.canvas
+**/Workspace/
+/docs/Canvas-handoff.md
+/docs/Geist-OFL.txt
+/docs/GeistMono-OFL.txt
+/docs/Roboto-OFL.txt
